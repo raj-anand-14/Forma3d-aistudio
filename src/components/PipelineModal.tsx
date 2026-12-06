@@ -1,4 +1,4 @@
-import { CheckCircle2, Cloud, Cpu, Download, Layers, Sparkles, X, Eye } from 'lucide-react';
+import { CheckCircle2, Cloud, Cpu, Download, KeyRound, Layers, Sparkles, X, Eye } from 'lucide-react';
 import type { ServerCapabilities } from '../types/studio';
 
 interface PipelineModalProps {
@@ -6,6 +6,7 @@ interface PipelineModalProps {
   onClose: () => void;
   apiReady: boolean | null;
   capabilities: ServerCapabilities | null;
+  onOpenSettings?: () => void;
 }
 
 export function PipelineModal({
@@ -13,11 +14,12 @@ export function PipelineModal({
   onClose,
   apiReady,
   capabilities,
+  onOpenSettings,
 }: PipelineModalProps) {
   if (!open) return null;
 
   const cloud = capabilities?.cloudProviders;
-  const anyCloud = Boolean(cloud?.tripo || cloud?.fal || cloud?.kaggle || cloud?.hf);
+  const anyCloud = Boolean(cloud?.kaggle || cloud?.hf);
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 p-4 sm:p-8">
@@ -103,35 +105,42 @@ export function PipelineModal({
                     {apiReady === null
                       ? 'Checking...'
                       : apiReady
-                        ? 'Connected & Active'
-                        : 'Server secret required'}
+                        ? 'Gemini AI Connected'
+                        : 'Local CLIP + Depth Fallback Active'}
                   </strong>
                 </span>
               </div>
-              <span className="text-slate-400 font-mono tabular-nums text-[11px]">
-                {capabilities
-                  ? `${capabilities.imageSynthModels.fast} · ${capabilities.imageSynthModels.cinema}`
-                  : 'Built-in 4-View SDF'}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-slate-400 font-mono tabular-nums text-[11px]">
+                  {apiReady && capabilities
+                    ? `${capabilities.imageSynthModels.fast} · ${capabilities.imageSynthModels.cinema}`
+                    : capabilities?.localAiModels?.visionClassifier ?? 'Xenova/clip-vit-base-patch32'}
+                </span>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSettings();
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/35 text-teal-300 font-medium text-[11px] transition-colors"
+                  >
+                    <KeyRound className="w-3 h-3" />
+                    API Keys
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="pt-2 border-t border-white/8 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="text-slate-400">
-                Cloud GPU Cluster:{' '}
+                Free Cloud GPU Cluster:{' '}
                 <span className={cloud?.kaggle ? 'text-teal-300 font-medium' : 'text-slate-500'}>
                   Kaggle T4×2 {cloud?.kaggle ? 'Active' : 'Off'}
                 </span>
                 {' · '}
                 <span className={cloud?.hf ? 'text-teal-300 font-medium' : 'text-slate-500'}>
-                  HF GPU {cloud?.hf ? 'Active' : 'Off'}
-                </span>
-                {' · '}
-                <span className={cloud?.tripo ? 'text-teal-300 font-medium' : 'text-slate-500'}>
-                  Tripo3D {cloud?.tripo ? 'Active' : 'Off'}
-                </span>
-                {' · '}
-                <span className={cloud?.fal ? 'text-teal-300 font-medium' : 'text-slate-500'}>
-                  Fal {cloud?.fal ? 'Active' : 'Off'}
+                  HF Free GPU (TRELLIS / TripoSG / Hunyuan3D) {cloud?.hf ? 'Active' : 'Off'}
                 </span>
               </div>
               <div className="flex items-center gap-1.5 text-teal-300 font-mono tabular-nums text-[11px]">

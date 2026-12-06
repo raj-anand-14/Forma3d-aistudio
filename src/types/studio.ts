@@ -1,11 +1,15 @@
 export type SubjectCategory =
   | 'auto'
   | 'object'
+  | 'material'
+  | 'anime'
+  | 'game_character'
   | 'person'
   | 'animal'
   | 'weapon'
   | 'furniture'
   | 'toy'
+  | 'vehicle'
   | 'group';
 
 export type GenerationMode = 'single' | 'multiview' | 'group' | 'text';
@@ -139,6 +143,9 @@ export interface ImageRecognitionResult {
   subjectName: string;
   category: Exclude<SubjectCategory, 'auto'>;
   subjectClass?: string;
+  recognitionSource?: 'gemini_vision' | 'local_clip';
+  modelUsed?: string;
+  confidence?: number;
   roomContext?: string;
   detectedSubjects?: DetectedSceneSubject[];
   recognizedElements: string[];
@@ -162,7 +169,8 @@ export interface TurnaroundViewState {
   cutoutUrl: string | null;
   depthUrl: string | null;
   status: 'idle' | 'generating' | 'ready' | 'error';
-  source: 'uploaded' | 'ai_synthesized';
+  source: 'uploaded' | 'ai_synthesized' | 'local_estimated';
+  modelUsed?: string | null;
   error?: string | null;
 }
 
@@ -195,9 +203,19 @@ export interface SceneSubjectAsset {
 
 export interface ServerCapabilities {
   geminiReady: boolean;
+  geminiModels?: {
+    vision: string;
+    fallback: string;
+  };
   imageSynthModels: {
     fast: string;
     cinema: string;
+  };
+  localAiModels?: {
+    backgroundRemoval: string;
+    depthEstimation: string;
+    visionClassifier: string;
+    localTurnaround: boolean;
   };
   cloudProviders: {
     tripo: boolean;

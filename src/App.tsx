@@ -19,6 +19,7 @@ import {
   FlipHorizontal2,
   Grid2x2,
   Image as ImageIcon,
+  KeyRound,
   Layers,
   Loader2,
   Paintbrush,
@@ -53,6 +54,7 @@ import { RightInspector } from './components/RightInspector';
 import type { SessionAssetItem } from './components/RightInspector';
 import { SamplesDrawer } from './components/SamplesDrawer';
 import { PipelineModal } from './components/PipelineModal';
+import { SettingsModal } from './components/SettingsModal';
 import { ExportModal } from './components/ExportModal';
 import type {
   Blueprint3D,
@@ -153,6 +155,8 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [samplesOpen, setSamplesOpen] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [synthNotice, setSynthNotice] = useState<string | null>(null);
   const [apiReady, setApiReady] = useState<boolean | null>(null);
   const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
 
@@ -258,21 +262,27 @@ export default function App() {
     })),
   );
 
-  // Check backend health & live capabilities once on mount
-  useEffect(() => {
-    fetch('/api/capabilities')
-      .then((r) => r.json())
-      .then((d: ServerCapabilities) => {
-        setCapabilities(d);
-        setApiReady(Boolean(d.geminiReady));
-      })
-      .catch(() => {
-        fetch('/api/health')
-          .then((r) => r.json())
-          .then((d) => setApiReady(Boolean(d.apiKeyConfigured)))
-          .catch(() => setApiReady(false));
-      });
+  // Check backend health & live capabilities
+  const refreshCapabilities = useCallback(async () => {
+    try {
+      const r = await fetch('/api/capabilities');
+      const d = (await r.json()) as ServerCapabilities;
+      setCapabilities(d);
+      setApiReady(Boolean(d.geminiReady));
+    } catch {
+      try {
+        const r = await fetch('/api/health');
+        const d = await r.json();
+        setApiReady(Boolean(d.apiKeyConfigured));
+      } catch {
+        setApiReady(false);
+      }
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshCapabilities();
+  }, [refreshCapabilities]);
 
   // Push new blueprint onto undo/redo stack
   const pushBlueprint = useCallback(
@@ -598,10 +608,11 @@ export default function App() {
     setIsAnalyzingImage(true);
     setAnalyzeError(null);
     try {
+      const payloadUrl = dataUrl.startsWith('data:') ? dataUrl : await urlToDataUrl(dataUrl);
       const res = await fetch('/api/analyze-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dataUrl }),
+        body: JSON.stringify({ dataUrl: payloadUrl }),
       });
       const data = await res.json();
       if (!res.ok || !data.recognition) {
@@ -633,10 +644,11 @@ export default function App() {
       setIsRemovingBg(true);
       setAnalyzeError(null);
       try {
+        const payloadUrl = sourceUrl.startsWith('data:') ? sourceUrl : await urlToDataUrl(sourceUrl);
         const res = await fetch('/api/remove-bg', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ dataUrl: sourceUrl }),
+          body: JSON.stringify({ dataUrl: payloadUrl }),
         });
         const data = await res.json();
         if (!res.ok || !data.cutoutDataUrl) {
@@ -813,7 +825,9 @@ export default function App() {
       }));
       setActiveTool('image');
       setDrawerOpen(true);
-      // Zero-cost upload prep: run ONLY local free RMBG-1.4 cutout (NEVER auto-spend Gemini API credits!)
+      setSynthNotice(null);
+      // Automatically run BOTH local RMBG-1.4 cutout AND AI subject identification (Gemini Vision or local CLIP AI)
+      void analyzeUploadedImage(dataUrl);
       void runNeuralRemoveBgRequest(dataUrl).then((rmbg) => {
         if (!rmbg) return;
         setImgSettings((s) => ({
@@ -828,7 +842,7 @@ export default function App() {
         }));
       });
     },
-    [runNeuralRemoveBgRequest],
+    [runNeuralRemoveBgRequest, analyzeUploadedImage],
   );
 
   const synthesizeTurnaroundAngles = useCallback(
@@ -888,9 +902,16 @@ export default function App() {
         });
 
         const data = await res.json();
+        setSynthNotice(data?.fallbackNotice ? String(data.fallbackNotice) : null);
         const returnedViews = (data?.views ?? {}) as Record<
           string,
-          { rawDataUrl?: string; cutoutDataUrl?: string; error?: string }
+          {
+            rawDataUrl?: string;
+            cutoutDataUrl?: string;
+            source?: 'ai_synthesized' | 'local_estimated';
+            modelUsed?: string;
+            error?: string;
+          }
         >;
 
         const resolvedCutouts: Partial<Record<'back' | 'left' | 'right', string>> = {};
@@ -906,7 +927,8 @@ export default function App() {
                 cutoutUrl: item.cutoutDataUrl,
                 depthUrl: null,
                 status: 'ready',
-                source: 'ai_synthesized',
+                source: item.source === 'local_estimated' ? 'local_estimated' : 'ai_synthesized',
+                modelUsed: item.modelUsed ?? null,
                 error: null,
               };
             } else {
@@ -1081,10 +1103,7 @@ export default function App() {
   };
 
   const hasCloudProviderReady = Boolean(
-    capabilities?.cloudProviders.tripo ||
-      capabilities?.cloudProviders.fal ||
-      capabilities?.cloudProviders.kaggle ||
-      capabilities?.cloudProviders.hf,
+    capabilities?.cloudProviders.kaggle || capabilities?.cloudProviders.hf,
   );
 
   const runGeneration = async (
@@ -1476,15 +1495,25 @@ export default function App() {
         return;
       } catch (err) {
         const isQuotaExhausted = err instanceof Error && err.message === '__FALLBACK_LOCAL__';
-        if (isQuotaExhausted) {
-          setGenError(
-            'Free Hugging Face ZeroGPU 3D quota is temporarily exhausted (0s left). Connect a free Kaggle GPU notebook (30 hrs/week NVIDIA T4×2) using the downloadable worker below and set KAGGLE_3D_URL in Settings > Secrets to combine Kaggle + Hugging Face GPU.',
+        if (activeEngine === 'auto') {
+          // Gracefully fall through to built-in local 4-View SDF + Depth-Anything-V2 engine in auto mode!
+          setSynthNotice(
+            isQuotaExhausted
+              ? 'Cloud GPU quota is cooling down — automatically switched to Built-in Local Depth-Anything-V2 3D Engine.'
+              : `Cloud GPU unavailable (${err instanceof Error ? err.message : 'error'}) — automatically switched to Local 3D Engine.`,
           );
+          setGenStage('Cloud GPU unavailable — switching to Local Depth-Anything-V2 3D Engine...');
         } else {
-          setGenError(err instanceof Error ? err.message : 'Cloud GPU 3D generation failed.');
+          if (isQuotaExhausted) {
+            setGenError(
+              'Free Hugging Face ZeroGPU 3D quota is temporarily exhausted (0s left). Connect a free Kaggle GPU notebook (30 hrs/week NVIDIA T4×2) or switch 3D Engine to Auto 360° / 4-View SDF.',
+            );
+          } else {
+            setGenError(err instanceof Error ? err.message : 'Cloud GPU 3D generation failed.');
+          }
+          setIsGenerating(false);
+          return;
         }
-        setIsGenerating(false);
-        return;
       }
     }
 
@@ -1574,7 +1603,7 @@ export default function App() {
             smoothness: 0.6,
           },
           depthLayers: recognition?.depthLayers,
-          parts: activeBlueprint.parts,
+          parts: [],
           sourceImageUrl: rawFront,
           neuralCutoutUrl: finalSettings.neuralCutoutUrl ?? null,
           neuralDepthUrl: frontDepthUrl,
@@ -1943,8 +1972,22 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Zone 3: 1 Primary Action */}
+        {/* Zone 3: Settings & Primary Action */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            title="Configure free Gemini, Hugging Face, and Kaggle GPU keys"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#181c27] hover:bg-[#222838] border border-white/10 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                apiReady ? 'bg-teal-400' : 'bg-amber-400'
+              }`}
+            />
+            <KeyRound className="w-3.5 h-3.5 text-teal-300" />
+            <span className="hidden sm:inline">API Keys</span>
+          </button>
           <button
             type="button"
             onClick={() => handleExport('glb')}
@@ -2100,33 +2143,7 @@ export default function App() {
                                 : 'bg-[#0e1118] text-slate-400 border-white/8 hover:text-white'
                             }`}
                           >
-                            HF GPU
-                          </button>
-                        )}
-                        {capabilities?.cloudProviders.tripo && (
-                          <button
-                            type="button"
-                            onClick={() => setEngine('tripo_cloud')}
-                            className={`py-1 px-1.5 rounded-md text-[10px] font-medium border transition-colors ${
-                              engine === 'tripo_cloud'
-                                ? 'bg-teal-500/20 text-teal-300 border-teal-500/40'
-                                : 'bg-[#0e1118] text-slate-400 border-white/8 hover:text-white'
-                            }`}
-                          >
-                            Tripo v3
-                          </button>
-                        )}
-                        {capabilities?.cloudProviders.fal && (
-                          <button
-                            type="button"
-                            onClick={() => setEngine('fal_cloud')}
-                            className={`py-1 px-1.5 rounded-md text-[10px] font-medium border transition-colors ${
-                              engine === 'fal_cloud'
-                                ? 'bg-teal-500/20 text-teal-300 border-teal-500/40'
-                                : 'bg-[#0e1118] text-slate-400 border-white/8 hover:text-white'
-                            }`}
-                          >
-                            Hunyuan3D
+                            HF Free GPU
                           </button>
                         )}
                       </div>
@@ -2444,12 +2461,16 @@ export default function App() {
                         onChange={(e) => setSubjectType(e.target.value as SubjectCategory)}
                         className="bg-[#0e1118] border border-white/10 rounded-md px-2 py-1 text-xs text-slate-200"
                       >
-                        <option value="auto">Auto-detect</option>
-                        <option value="person">Person / Character</option>
-                        <option value="animal">Animal / Creature</option>
-                        <option value="weapon">Weapon / Bow</option>
-                        <option value="furniture">Furniture</option>
+                        <option value="auto">Auto-detect (AI)</option>
+                        <option value="anime">Anime Character</option>
+                        <option value="game_character">Game Character</option>
+                        <option value="person">Real Person</option>
                         <option value="toy">Toy / Figurine</option>
+                        <option value="animal">Animal / Creature</option>
+                        <option value="weapon">Weapon / Prop</option>
+                        <option value="furniture">Furniture</option>
+                        <option value="vehicle">Vehicle / Mech</option>
+                        <option value="material">Material / Surface</option>
                         <option value="object">General Object</option>
                         <option value="group">Multi-Character Group</option>
                       </select>
@@ -2560,12 +2581,31 @@ export default function App() {
 
                     {recognition && (
                       <div className="space-y-1.5 text-[10px]">
-                        <div className="text-teal-300 font-medium">
-                          {recognition.subjectClass || recognition.category}
-                          {recognition.recognizedElements.length > 0
-                            ? ` · ${recognition.recognizedElements.slice(0, 4).join(' · ')}`
-                            : ''}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-medium ${
+                              recognition.recognitionSource === 'gemini_vision'
+                                ? 'bg-teal-500/20 text-teal-300'
+                                : 'bg-indigo-500/20 text-indigo-300'
+                            }`}
+                          >
+                            {recognition.recognitionSource === 'gemini_vision'
+                              ? `Gemini AI${recognition.modelUsed ? ` · ${recognition.modelUsed}` : ''}`
+                              : `Local CLIP AI${
+                                  typeof recognition.confidence === 'number'
+                                    ? ` · ${Math.round(recognition.confidence * 100)}%`
+                                    : ''
+                                }`}
+                          </span>
+                          <span className="text-teal-300 font-medium">
+                            {recognition.subjectClass || recognition.category}
+                          </span>
                         </div>
+                        {recognition.recognizedElements.length > 0 && (
+                          <div className="text-slate-300">
+                            {recognition.recognizedElements.slice(0, 4).join(' · ')}
+                          </div>
+                        )}
                         <p className="text-slate-400 leading-snug">
                           {recognition.anatomyAndStructure || recognition.foregroundDescription}
                         </p>
@@ -3490,10 +3530,9 @@ export default function App() {
               <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums truncate">
                 {hasCustomPhoto && !customModelGenerated
                   ? `${imgSettings.bgRemoved ? 'BG Removed' : 'Original BG'} · Click Generate 3D Model when ready`
-                  : `${
-                      activeBlueprint.category.charAt(0).toUpperCase() +
-                      activeBlueprint.category.slice(1)
-                    } · ${meshStats.partsCount} parts · ${meshStats.triangles.toLocaleString()} tris${
+                  : `${activeBlueprint.category
+                      .replace(/_/g, ' ')
+                      .replace(/\b\w/g, (c) => c.toUpperCase())} · ${meshStats.partsCount} parts · ${meshStats.triangles.toLocaleString()} tris${
                       activeBlueprint.generationMs
                         ? ` · ${(activeBlueprint.generationMs / 1000).toFixed(1)}s`
                         : ''
@@ -3618,12 +3657,31 @@ export default function App() {
                           }}
                         >
                           {thumbSrc ? (
-                            <img
-                              src={thumbSrc}
-                              alt={slot.label}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-contain p-1.5"
-                            />
+                            <>
+                              <img
+                                src={thumbSrc}
+                                alt={slot.label}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-contain p-1.5"
+                              />
+                              {!isFront && state.status === 'ready' && (
+                                <span
+                                  className={`absolute top-1 left-1 px-1.5 py-0.5 rounded text-[8px] font-semibold uppercase tracking-wide ${
+                                    state.source === 'ai_synthesized'
+                                      ? 'bg-teal-500/80 text-[#071312]'
+                                      : state.source === 'local_estimated'
+                                        ? 'bg-indigo-500/80 text-white'
+                                        : 'bg-black/75 text-slate-200'
+                                  }`}
+                                >
+                                  {state.source === 'ai_synthesized'
+                                    ? 'Gemini'
+                                    : state.source === 'local_estimated'
+                                      ? 'Local Depth'
+                                      : 'Upload'}
+                                </span>
+                              )}
+                            </>
                           ) : (
                             <span className="text-[10px] text-slate-500 px-2 text-center">
                               {state.status === 'error'
@@ -3707,11 +3765,7 @@ export default function App() {
                   <button
                     type="button"
                     disabled={isSynthesizingViews || isRemovingBg || isGenerating}
-                    onClick={() =>
-                      void synthesizeTurnaroundAngles(
-                        qualityTier === 'fast' ? ['back'] : ['back', 'left', 'right'],
-                      )
-                    }
+                    onClick={() => void synthesizeTurnaroundAngles(['back', 'left', 'right'])}
                     className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1c212e] hover:bg-[#252c3d] border border-teal-500/35 text-xs font-semibold text-teal-200 transition-colors disabled:opacity-45"
                   >
                     {isSynthesizingViews ? (
@@ -3732,6 +3786,22 @@ export default function App() {
                     Generate 3D Model
                   </button>
                 </div>
+
+                {synthNotice && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 px-3 py-2 rounded-lg bg-indigo-500/12 border border-indigo-400/30 text-[11px] text-indigo-200 max-w-xl text-center">
+                    <span>{synthNotice}</span>
+                    {!apiReady && (
+                      <button
+                        type="button"
+                        onClick={() => setSettingsOpen(true)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-teal-200 font-semibold text-[10px]"
+                      >
+                        <KeyRound className="w-3 h-3" />
+                        Add Gemini Key
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <p className="text-[11px] text-slate-400 text-center max-w-lg">
                   Remove BG &amp; Crop cleanly, preview or synthesize Back/Left/Right views (or click Generate 3D Model to run the full 360° reconstruction automatically).
@@ -3876,6 +3946,14 @@ export default function App() {
         }}
         apiReady={apiReady}
         capabilities={capabilities}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        capabilities={capabilities}
+        onSaved={refreshCapabilities}
       />
 
       <ExportModal

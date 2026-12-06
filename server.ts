@@ -1,6 +1,7 @@
 import express from 'express';
 import type { Request, Response } from 'express';
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -11,13 +12,95 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const ENV_FILE_PATH = path.resolve(__dirname, '.env');
 
 const PORT = Number(process.env.PORT || 3000);
-// Ultra-low-cost defaults: gemini-3.1-flash-lite for vision/JSON & flash-lite-image for optional view synthesis
-const PRIMARY_MODEL = 'gemini-3.1-flash-lite';
-const FALLBACK_MODEL = 'gemini-4-hydrogen';
-const IMAGE_SYNTH_FAST = 'gemini-3.1-flash-lite-image';
-const IMAGE_SYNTH_CINEMA = 'gemini-nano-banana-2.1';
+const LOCAL_CLIP_MODEL = 'Xenova/clip-vit-base-patch32';
+
+const PLACEHOLDER_SECRET_RE =
+  /^(my_|your_|replace_|enter_|example_|insert_|paste_|todo|changeme|placeholder|none|null|undefined)/i;
+
+function getValidSecret(envKey: string): string {
+  const raw = (process.env[envKey] ?? '').trim().replace(/^["']|["']$/g, '').trim();
+  if (!raw || PLACEHOLDER_SECRET_RE.test(raw)) return '';
+  if (envKey !== 'KAGGLE_3D_URL' && envKey !== 'KAGGLE_3D_TOKEN' && raw.length < 8) return '';
+  return raw;
+}
+
+function maskSecret(val: string): string {
+  if (!val) return '';
+  if (val.length <= 8) return '••••';
+  return `${val.slice(0, 4)}••••${val.slice(-4)}`;
+}
+
+function getVisionModelChain(): string[] {
+  const candidates = [
+    process.env.GEMINI_MODEL?.trim(),
+    'gemini-2.5-flash',
+    process.env.GEMINI_FALLBACK_MODEL?.trim(),
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash-lite',
+  ].filter((m): m is string => Boolean(m));
+  return Array.from(new Set(candidates));
+}
+
+function getImageSynthModelChain(qualityTier: string): string[] {
+  const candidates =
+    qualityTier === 'cinema'
+      ? [
+          process.env.GEMINI_IMAGE_CINEMA_MODEL?.trim(),
+          'gemini-3-pro-image',
+          process.env.GEMINI_IMAGE_MODEL?.trim(),
+          'gemini-3.1-flash-image',
+          'gemini-2.5-flash-image',
+          'gemini-3.1-flash-lite-image',
+        ]
+      : [
+          process.env.GEMINI_IMAGE_MODEL?.trim(),
+          'gemini-3.1-flash-image',
+          'gemini-2.5-flash-image',
+          'gemini-3.1-flash-lite-image',
+        ];
+  return Array.from(new Set(candidates.filter((m): m is string => Boolean(m))));
+}
+
+const PRIMARY_MODEL = getVisionModelChain()[0];
+const FALLBACK_MODEL = getVisionModelChain()[1] ?? PRIMARY_MODEL;
+const IMAGE_SYNTH_FAST = getImageSynthModelChain('balanced')[0];
+const IMAGE_SYNTH_CINEMA = getImageSynthModelChain('cinema')[0];
+
+function upsertEnvFile(updates: Record<string, string | null>): void {
+  let content = '';
+  try {
+    if (fs.existsSync(ENV_FILE_PATH)) {
+      content = fs.readFileSync(ENV_FILE_PATH, 'utf8');
+    }
+  } catch {
+    content = '';
+  }
+
+  const lines = content ? content.split(/\r?\n/) : [];
+  const handled = new Set<string>();
+  const nextLines = lines.map((line) => {
+    const match = /^\s*([A-Z0-9_]+)\s*=/.exec(line);
+    if (!match) return line;
+    const key = match[1];
+    if (!(key in updates)) return line;
+    handled.add(key);
+    const val = updates[key];
+    if (val === null) return `${key}=""`;
+    const escaped = val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `${key}="${escaped}"`;
+  });
+
+  for (const [key, val] of Object.entries(updates)) {
+    if (handled.has(key)) continue;
+    const escaped = (val ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    nextLines.push(`${key}="${escaped}"`);
+  }
+
+  fs.writeFileSync(ENV_FILE_PATH, nextLines.join('\n').replace(/\n*$/, '\n'), 'utf8');
+}
 
 // Bounded in-memory SHA-256 response cache so repeated requests on the same photo cost $0
 const geminiResponseCache = new Map<string, { payload: unknown; ts: number }>();
@@ -136,17 +219,14 @@ async function generateWithFallback(
     seed?: number;
   },
 ) {
-  const attempts: Array<{ model: string; thinking: ThinkingLevel; delayMs: number }> = [
-    { model: PRIMARY_MODEL, thinking: ThinkingLevel.MINIMAL, delayMs: 0 },
-    { model: FALLBACK_MODEL, thinking: ThinkingLevel.LOW, delayMs: 400 },
-  ];
-
+  const models = getVisionModelChain();
   let lastError: unknown;
-  for (let i = 0; i < attempts.length; i++) {
-    const { model, thinking, delayMs } = attempts[i];
-    if (delayMs > 0) {
-      await sleep(delayMs);
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    if (i > 0) {
+      await sleep(300);
     }
+    const supportsThinkingLevel = /^gemini-(3|4)/i.test(model);
     try {
       const response = await ai.models.generateContent({
         model,
@@ -155,7 +235,7 @@ async function generateWithFallback(
           ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
           responseMimeType: 'application/json',
           responseSchema: params.responseSchema as never,
-          thinkingConfig: { thinkingLevel: thinking },
+          ...(supportsThinkingLevel ? { thinkingConfig: { thinkingLevel: params.thinkingLevel } } : {}),
           ...(params.seed !== undefined ? { seed: params.seed } : {}),
         },
       });
@@ -163,8 +243,19 @@ async function generateWithFallback(
     } catch (err) {
       lastError = err;
       const info = parseUpstreamError(err);
+      const rawMsg = err instanceof Error ? err.message : String(err ?? '');
       console.warn(`[Gemini] Attempt ${i + 1} (${model}) failed (${info.status}): ${info.message}`);
-      if (!info.isTransient) {
+      const isAuthOrBilling =
+        /API_KEY_INVALID|API key not valid|PERMISSION_DENIED|spending cap|billing|quota exceeded/i.test(rawMsg);
+      if (isAuthOrBilling) {
+        throw err;
+      }
+      const canFallback =
+        info.isTransient ||
+        info.status === 404 ||
+        info.status === 429 ||
+        /not found|not supported|unknown model|thinking/i.test(rawMsg);
+      if (!canFallback) {
         throw err;
       }
     }
@@ -173,15 +264,15 @@ async function generateWithFallback(
 }
 
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = getValidSecret('GEMINI_API_KEY');
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+    throw new Error('GEMINI_API_KEY is not configured. Add your Gemini API key in Settings.');
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
-        'User-Agent': 'aistudio-build',
+        'User-Agent': 'forma3d-studio',
       },
     },
   });
@@ -219,7 +310,10 @@ async function getRmbgPipeline() {
         } as never,
       });
       return { model, processor };
-    })();
+    })().catch((err) => {
+      rmbgPromise = null;
+      throw err;
+    });
   }
   return rmbgPromise;
 }
@@ -229,9 +323,25 @@ async function getDepthPipeline() {
   if (!depthPromise) {
     depthPromise = pipeline('depth-estimation', 'onnx-community/depth-anything-v2-small', {
       dtype: 'q8',
+    }).catch((err) => {
+      depthPromise = null;
+      throw err;
     });
   }
   return depthPromise;
+}
+
+let clipPromise: Promise<any> | null = null;
+async function getClipPipeline() {
+  if (!clipPromise) {
+    clipPromise = pipeline('zero-shot-image-classification', LOCAL_CLIP_MODEL, {
+      dtype: 'q8',
+    }).catch((err) => {
+      clipPromise = null;
+      throw err;
+    });
+  }
+  return clipPromise;
 }
 
 async function rawImageToPngDataUrl(img: RawImage): Promise<string> {
@@ -463,6 +573,712 @@ async function runLocalRmbg(buf: Buffer, mimeType: string): Promise<{
   return { cutoutDataUrl, autoCropRect, width: w, height: h };
 }
 
+function rgbToHex(r: number, g: number, b: number): string {
+  const clampByte = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+  return (
+    '#' +
+    [clampByte(r), clampByte(g), clampByte(b)]
+      .map((c) => c.toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+interface ClipCategorySpec {
+  label: string;
+  category:
+    | 'anime'
+    | 'game_character'
+    | 'group'
+    | 'person'
+    | 'toy'
+    | 'animal'
+    | 'weapon'
+    | 'furniture'
+    | 'vehicle'
+    | 'material'
+    | 'object';
+  subjectClass: string;
+  defaultName: string;
+  depthRatio: number;
+  anatomy: string;
+  backDesc: string;
+  sideDesc: string;
+}
+
+const LOCAL_CLIP_CATEGORIES: ClipCategorySpec[] = [
+  {
+    label: 'an anime character, manga character, or Japanese cel-shaded anime illustration',
+    category: 'anime',
+    subjectClass: 'Anime Character',
+    defaultName: 'Anime Character Figure',
+    depthRatio: 0.48,
+    anatomy: 'Stylized anime character proportions with sculpted hair silhouette, expressive head, torso, and outfit layers.',
+    backDesc: 'Rear view of styled anime hair, back of outfit/cape, and continuous silhouette matching front colors.',
+    sideDesc: '90-degree side profile showing hair volume, stylized facial profile, limb separation, and outfit depth.',
+  },
+  {
+    label: 'a video game character, 3D game fighter, CGI hero, or game character render',
+    category: 'game_character',
+    subjectClass: 'Game Character',
+    defaultName: 'Video Game Character',
+    depthRatio: 0.54,
+    anatomy: 'Detailed game character silhouette with layered costume, armor/jacket folds, head, and dynamic action stance.',
+    backDesc: 'Rear 180-degree view of character head/hair, back of jacket or armor plating, and rear stance.',
+    sideDesc: '90-degree side profile showing athletic torso depth, raised arms/weapons clearance, and costume thickness.',
+  },
+  {
+    label: 'multiple people, a duo of fighters, or a group of characters standing together',
+    category: 'group',
+    subjectClass: 'Multi-Character Group',
+    defaultName: 'Multi-Character Scene',
+    depthRatio: 0.68,
+    anatomy: 'Multiple distinct figures arranged in foreground and background depth layers with separated silhouettes.',
+    backDesc: 'Rear 180-degree view of all figures with left/right positions swapped and continuous backs of clothing/hair.',
+    sideDesc: '90-degree side profile clearly separating foreground and background figures along depth axis.',
+  },
+  {
+    label: 'a real human person, portrait photograph, or full-body photo of a person',
+    category: 'person',
+    subjectClass: 'Real Person',
+    defaultName: 'Human Figure',
+    depthRatio: 0.46,
+    anatomy: 'Natural human anatomy with head, hair, shoulders, torso, arms, and clothing folds.',
+    backDesc: 'Rear view showing back of head and hair, continuous back of shirt/jacket, and natural shoulder contour.',
+    sideDesc: '90-degree profile showing natural nose/chin contour, chest-to-back thickness, and arm clearance.',
+  },
+  {
+    label: 'a toy, action figure, collectible figurine, lego minifigure, or plush doll',
+    category: 'toy',
+    subjectClass: 'Toy / Collectible Figurine',
+    defaultName: 'Collectible Toy Figure',
+    depthRatio: 0.62,
+    anatomy: 'Compact collectible toy silhouette with rounded sculptural forms, articulated limbs, and painted finish.',
+    backDesc: 'Smooth rear sculpt of figurine head, back casing/outfit seams, and balanced base.',
+    sideDesc: 'Rounded 90-degree profile showing chunky toy proportions and limb depth.',
+  },
+  {
+    label: 'an animal, pet, wildlife creature, or fantasy monster',
+    category: 'animal',
+    subjectClass: 'Animal / Creature',
+    defaultName: 'Animal / Creature Model',
+    depthRatio: 0.72,
+    anatomy: 'Organic creature anatomy with head, muzzle/ears, torso, limbs, and tail/wings contour.',
+    backDesc: 'Rear view showing back fur/scales/feathers, hindquarters, and rear contour.',
+    sideDesc: 'Full-depth side profile capturing snout/head projection, body length, and limb stance.',
+  },
+  {
+    label: 'a weapon, sword, archery bow, firearm, shield, or fantasy prop',
+    category: 'weapon',
+    subjectClass: 'Weapon / Prop',
+    defaultName: '3D Weapon / Prop',
+    depthRatio: 0.28,
+    anatomy: 'Sharp mechanical or forged prop geometry with grip/handle, guard, and tapered blade or limbs.',
+    backDesc: 'Matching reverse face of weapon/prop with symmetrical hardware, fasteners, and surface patina.',
+    sideDesc: 'Thin profile edge highlighting blade/frame thickness, handle wrap, and guard relief.',
+  },
+  {
+    label: 'a piece of furniture such as a chair, armchair, sofa, table, cabinet, or lamp',
+    category: 'furniture',
+    subjectClass: 'Furniture',
+    defaultName: '3D Furniture Piece',
+    depthRatio: 0.78,
+    anatomy: 'Structural frame with load-bearing legs/base, primary seat/surface volume, and backrest or shade.',
+    backDesc: 'Rear structural view showing backrest upholstery/frame, rear legs, and joinery.',
+    sideDesc: 'Deep side elevation showing seat depth, backrest rake angle, and leg geometry.',
+  },
+  {
+    label: 'a vehicle, car, motorcycle, robot mech, tank, airplane, or spaceship',
+    category: 'vehicle',
+    subjectClass: 'Vehicle / Mech',
+    defaultName: '3D Vehicle / Mech',
+    depthRatio: 0.82,
+    anatomy: 'Hard-surface chassis with paneled bodywork, cockpit/cabin, wheels or thrusters, and mechanical vents.',
+    backDesc: 'Rear chassis view with taillights/exhaust/thrusters and symmetrical panel lines.',
+    sideDesc: 'Longitudinal side profile showing full wheelbase/hull depth and aerodynamic silhouette.',
+  },
+  {
+    label: 'a raw material surface, texture swatch, mineral rock, crystal, wood block, or fabric material',
+    category: 'material',
+    subjectClass: 'Material / Surface Specimen',
+    defaultName: 'Sculpted Material Object',
+    depthRatio: 0.55,
+    anatomy: 'Surface-rich material specimen featuring relief grain, facets, bevels, and physical PBR micro-structure.',
+    backDesc: 'Continuous material surface wrapping cleanly around the rear volume with matching grain and tone.',
+    sideDesc: 'Side cross-section showing volumetric thickness, edge bevels, and tactile surface relief.',
+  },
+  {
+    label: 'an everyday 3D product, gadget, camera, bottle, sneaker, helmet, or sculptural object',
+    category: 'object',
+    subjectClass: '3D Object / Product',
+    defaultName: '3D Product Object',
+    depthRatio: 0.62,
+    anatomy: 'Cohesive solid 3D product housing with primary body volume, bevels, functional controls, and base.',
+    backDesc: 'Clean rear housing matching the primary finish, contours, and subtle structural seams.',
+    sideDesc: 'Balanced 90-degree product profile showing depth thickness and protruding details.',
+  },
+];
+
+const LOCAL_CLIP_MATERIALS: Array<{ label: string; name: string }> = [
+  { label: 'glossy metallic chrome, brushed steel, or armor metal', name: 'Brushed Metal' },
+  { label: 'leather jacket, snakeskin leather, or glossy dark vinyl', name: 'Textured Leather' },
+  { label: 'matte fabric, cloth clothing, cotton, or denim', name: 'Matte Fabric' },
+  { label: 'smooth painted plastic, vinyl toy, or glossy resin', name: 'Painted Plastic / Resin' },
+  { label: 'natural wood grain, carved hardwood, or bamboo', name: 'Natural Wood' },
+  { label: 'human skin, stylized hair, fur, or organic surface', name: 'Organic Skin / Hair' },
+  { label: 'stone, marble, ceramic, porcelain, or clay', name: 'Ceramic / Stone' },
+  { label: 'translucent glass, crystal, or glowing sci-fi emissive surface', name: 'Glass / Crystal' },
+];
+
+async function runLocalClipRecognition(buf: Buffer, mimeType: string) {
+  const rawImg = await RawImage.fromBlob(new Blob([new Uint8Array(buf)], { type: mimeType }));
+  const rgbaImg = rawImg.channels === 4 ? rawImg : rawImg.rgba();
+  const w = rgbaImg.width;
+  const h = rgbaImg.height;
+  const data = rgbaImg.data;
+  const total = w * h;
+
+  // Detect transparency & foreground bounding box + dominant palette
+  let transCount = 0;
+  for (let i = 0; i < total; i += 4) {
+    if (data[i * 4 + 3] < 220) transCount++;
+  }
+  const hasAlphaCutout = transCount > total * 0.015;
+
+  // Estimate border background color
+  let bgR = 0, bgG = 0, bgB = 0, bgN = 0;
+  for (let x = 0; x < w; x += Math.max(1, Math.floor(w / 32))) {
+    for (const y of [0, h - 1]) {
+      const i = (y * w + x) * 4;
+      if (!hasAlphaCutout || data[i + 3] > 200) {
+        bgR += data[i];
+        bgG += data[i + 1];
+        bgB += data[i + 2];
+        bgN++;
+      }
+    }
+  }
+  const avgBgR = bgN > 0 ? bgR / bgN : 240;
+  const avgBgG = bgN > 0 ? bgG / bgN : 240;
+  const avgBgB = bgN > 0 ? bgB / bgN : 240;
+
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  let fgTopR = 0, fgTopG = 0, fgTopB = 0, fgTopN = 0;
+  let fgMidR = 0, fgMidG = 0, fgMidB = 0, fgMidN = 0;
+  let fgBotR = 0, fgBotG = 0, fgBotB = 0, fgBotN = 0;
+  let borderVariance = 0;
+  let borderSamples = 0;
+
+  const step = Math.max(1, Math.floor(Math.max(w, h) / 160));
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
+      const isBorder = x < w * 0.08 || x > w * 0.92 || y < h * 0.08 || y > h * 0.92;
+      if (isBorder && a > 128) {
+        borderVariance += Math.abs(r - avgBgR) + Math.abs(g - avgBgG) + Math.abs(b - avgBgB);
+        borderSamples++;
+      }
+      const isFg = hasAlphaCutout
+        ? a >= 120
+        : Math.abs(r - avgBgR) + Math.abs(g - avgBgG) + Math.abs(b - avgBgB) > 48;
+      if (!isFg) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+
+  if (maxX <= minX || maxY <= minY) {
+    minX = Math.round(w * 0.08);
+    maxX = Math.round(w * 0.92);
+    minY = Math.round(h * 0.05);
+    maxY = Math.round(h * 0.95);
+  }
+
+  const bh = Math.max(1, maxY - minY);
+  for (let y = minY; y <= maxY; y += step) {
+    const relY = (y - minY) / bh;
+    for (let x = minX; x <= maxX; x += step) {
+      const i = (y * w + x) * 4;
+      if (hasAlphaCutout && data[i + 3] < 120) continue;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      if (relY < 0.25) {
+        fgTopR += r; fgTopG += g; fgTopB += b; fgTopN++;
+      } else if (relY < 0.65) {
+        fgMidR += r; fgMidG += g; fgMidB += b; fgMidN++;
+      } else {
+        fgBotR += r; fgBotG += g; fgBotB += b; fgBotN++;
+      }
+    }
+  }
+
+  const topHex = fgTopN > 0 ? rgbToHex(fgTopR / fgTopN, fgTopG / fgTopN, fgTopB / fgTopN) : '#2a2a30';
+  const midHex = fgMidN > 0 ? rgbToHex(fgMidR / fgMidN, fgMidG / fgMidN, fgMidB / fgMidN) : '#4b5563';
+  const botHex = fgBotN > 0 ? rgbToHex(fgBotR / fgBotN, fgBotG / fgBotN, fgBotB / fgBotN) : '#1f2937';
+  const bgHex = rgbToHex(avgBgR, avgBgG, avgBgB);
+  const hasBusyBackground = !hasAlphaCutout && borderSamples > 0 && borderVariance / borderSamples > 36;
+
+  // Composite onto clean white RGB image for CLIP classification
+  const rgbForClip = new Uint8ClampedArray(total * 3);
+  for (let i = 0; i < total; i++) {
+    const af = hasAlphaCutout ? data[i * 4 + 3] / 255 : 1;
+    rgbForClip[i * 3] = Math.round(data[i * 4] * af + 245 * (1 - af));
+    rgbForClip[i * 3 + 1] = Math.round(data[i * 4 + 1] * af + 245 * (1 - af));
+    rgbForClip[i * 3 + 2] = Math.round(data[i * 4 + 2] * af + 245 * (1 - af));
+  }
+  const clipInput = await new RawImage(rgbForClip, w, h, 3).resize(
+    Math.min(384, w),
+    Math.min(384, h),
+  );
+
+  let bestCat = LOCAL_CLIP_CATEGORIES[LOCAL_CLIP_CATEGORIES.length - 1];
+  let confidence = 0.5;
+  let secondaryTag = '';
+  let detectedMaterials = ['Matte Surface', 'PBR Textured'];
+
+  try {
+    const classifier = await getClipPipeline();
+    const catScores = (await classifier(
+      clipInput,
+      LOCAL_CLIP_CATEGORIES.map((c) => c.label),
+    )) as Array<{ label: string; score: number }>;
+
+    if (Array.isArray(catScores) && catScores.length > 0) {
+      const topHit = LOCAL_CLIP_CATEGORIES.find((c) => c.label === catScores[0].label);
+      if (topHit) {
+        bestCat = topHit;
+        confidence = Number(catScores[0].score.toFixed(3));
+      }
+      if (catScores[1] && catScores[1].score > 0.16) {
+        const secondHit = LOCAL_CLIP_CATEGORIES.find((c) => c.label === catScores[1].label);
+        if (secondHit && secondHit.category !== bestCat.category) {
+          secondaryTag = secondHit.subjectClass;
+        }
+      }
+    }
+
+    const matScores = (await classifier(
+      clipInput,
+      LOCAL_CLIP_MATERIALS.map((m) => m.label),
+    )) as Array<{ label: string; score: number }>;
+    if (Array.isArray(matScores) && matScores.length > 0) {
+      detectedMaterials = matScores
+        .slice(0, 3)
+        .map((s) => LOCAL_CLIP_MATERIALS.find((m) => m.label === s.label)?.name)
+        .filter((x): x is string => Boolean(x));
+    }
+  } catch (clipErr) {
+    console.warn('[Local CLIP] Classifier unavailable, using pixel fallback:', clipErr);
+  }
+
+  const ymin = Math.max(0, Math.round((minY / h) * 1000));
+  const xmin = Math.max(0, Math.round((minX / w) * 1000));
+  const ymax = Math.min(1000, Math.round((maxY / h) * 1000));
+  const xmax = Math.min(1000, Math.round((maxX / w) * 1000));
+  const midY1 = Math.round(ymin + (ymax - ymin) * 0.28);
+  const midY2 = Math.round(ymin + (ymax - ymin) * 0.68);
+
+  const recognizedElements = [
+    bestCat.subjectClass,
+    ...(secondaryTag ? [secondaryTag] : []),
+    ...detectedMaterials.slice(0, 2),
+  ];
+
+  const isHumanoid =
+    bestCat.category === 'person' ||
+    bestCat.category === 'anime' ||
+    bestCat.category === 'game_character' ||
+    bestCat.category === 'group' ||
+    bestCat.category === 'toy';
+
+  return {
+    subjectName: bestCat.defaultName,
+    category: bestCat.category,
+    subjectClass: `${bestCat.subjectClass}${secondaryTag ? ` · ${secondaryTag}` : ''}`,
+    recognitionSource: 'local_clip' as const,
+    modelUsed: LOCAL_CLIP_MODEL,
+    confidence,
+    recognizedElements,
+    foregroundDescription: `Identified by local CLIP neural vision (${Math.round(confidence * 100)}% confidence) as ${bestCat.subjectClass} with ${detectedMaterials.join(', ').toLowerCase()} surface cues.`,
+    anatomyAndStructure: bestCat.anatomy,
+    backViewDescription: bestCat.backDesc,
+    sideProfileDescription: bestCat.sideDesc,
+    materialPalette: detectedMaterials,
+    estimatedDepthRatio: bestCat.depthRatio,
+    hasBusyBackground,
+    subjectBbox: [ymin, xmin, ymax, xmax] as [number, number, number, number],
+    foregroundPolygons: [
+      {
+        points: [
+          [xmin, ymin],
+          [xmax, ymin],
+          [xmax, ymax],
+          [xmin, ymax],
+        ],
+      },
+    ],
+    depthLayers: isHumanoid
+      ? [
+          { label: 'Head & Hair', bbox: [ymin, xmin, midY1, xmax], depthBoost: 1.18, zOffset: 0.08, zone: 'head_hair' },
+          { label: 'Upper Body / Torso', bbox: [midY1, xmin, midY2, xmax], depthBoost: 1.25, zOffset: 0.12, zone: 'torso' },
+          { label: 'Lower Body / Base', bbox: [midY2, xmin, ymax, xmax], depthBoost: 1.05, zOffset: 0.02, zone: 'legs' },
+        ]
+      : [
+          { label: 'Upper Volume', bbox: [ymin, xmin, midY1, xmax], depthBoost: 1.12, zOffset: 0.05, zone: 'frame' },
+          { label: 'Core Body', bbox: [midY1, xmin, midY2, xmax], depthBoost: 1.28, zOffset: 0.1, zone: 'torso' },
+          { label: 'Lower Base', bbox: [midY2, xmin, ymax, xmax], depthBoost: 1.08, zOffset: 0.02, zone: 'accessory' },
+        ],
+    bgHintColors: [bgHex],
+    fgHintColors: [topHex, midHex, botHex],
+    backHints: {
+      hairOrTopColorHex: topHex,
+      upperBodyColorHex: midHex,
+      lowerBodyColorHex: botHex,
+      backDescription: bestCat.backDesc,
+    },
+  };
+}
+
+async function computeNormalizedDepthField(
+  rgbaImg: RawImage,
+): Promise<{ depth: Uint8Array; width: number; height: number }> {
+  const w = rgbaImg.width;
+  const h = rgbaImg.height;
+  const total = w * h;
+  const src = rgbaImg.data;
+
+  let hasTransparency = false;
+  for (let i = 0; i < total; i += 7) {
+    if (src[i * 4 + 3] < 240) {
+      hasTransparency = true;
+      break;
+    }
+  }
+
+  const rgbClean = new Uint8ClampedArray(total * 3);
+  for (let i = 0; i < total; i++) {
+    const a = hasTransparency ? src[i * 4 + 3] / 255 : 1;
+    rgbClean[i * 3] = Math.round(src[i * 4] * a + 235 * (1 - a));
+    rgbClean[i * 3 + 1] = Math.round(src[i * 4 + 1] * a + 235 * (1 - a));
+    rgbClean[i * 3 + 2] = Math.round(src[i * 4 + 2] * a + 235 * (1 - a));
+  }
+
+  const depthEst = await getDepthPipeline();
+  const depthOut = await depthEst(new RawImage(rgbClean, w, h, 3));
+  const depthRaw: RawImage = depthOut.depth;
+  const dData = depthRaw.data;
+  const dw = depthRaw.width;
+  const dh = depthRaw.height;
+
+  const alphaAtDepth = hasTransparency ? (await rgbaImg.resize(dw, dh)).data : null;
+
+  let minD = 255;
+  let maxD = 0;
+  for (let i = 0; i < dw * dh; i++) {
+    if (alphaAtDepth && alphaAtDepth[i * 4 + 3] < 128) continue;
+    const v = dData[i];
+    if (v < minD) minD = v;
+    if (v > maxD) maxD = v;
+  }
+  if (maxD <= minD + 4) {
+    minD = 0;
+    maxD = 255;
+  }
+
+  const norm = new Uint8Array(dw * dh);
+  const span = Math.max(1, maxD - minD);
+  for (let i = 0; i < dw * dh; i++) {
+    const fg = !alphaAtDepth || alphaAtDepth[i * 4 + 3] >= 96;
+    norm[i] = fg ? Math.max(0, Math.min(255, Math.round(((dData[i] - minD) / span) * 255))) : 0;
+  }
+
+  return { depth: norm, width: dw, height: dh };
+}
+
+function parseHexColor(hex?: string): [number, number, number] | null {
+  if (!hex) return null;
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/**
+ * Local zero-cost depth-guided orthographic turnaround synthesizer.
+ * Produces clean transparent Back 180°, Left 90°, and Right -90° cutouts from
+ * RMBG-1.4 foreground mask + Depth-Anything-V2 depth field when Gemini API is unavailable.
+ */
+async function synthesizeLocalDepthTurnaround(
+  buf: Buffer,
+  mimeType: string,
+  angles: Array<'back' | 'left' | 'right'>,
+  recognition?: Record<string, any> | null,
+): Promise<
+  Record<
+    string,
+    {
+      angle: 'back' | 'left' | 'right';
+      rawDataUrl: string;
+      cutoutDataUrl: string;
+      autoCropRect: { left: number; top: number; right: number; bottom: number };
+      modelUsed: string;
+      source: 'local_estimated';
+    }
+  >
+> {
+  let raw = await RawImage.fromBlob(new Blob([new Uint8Array(buf)], { type: mimeType }));
+  let rgba = raw.channels === 4 ? raw : raw.rgba();
+
+  // Check if input already has a transparent background; if not, run local RMBG-1.4 first
+  let transPixels = 0;
+  for (let i = 0; i < rgba.width * rgba.height; i += 6) {
+    if (rgba.data[i * 4 + 3] < 220) transPixels++;
+  }
+  if (transPixels < (rgba.width * rgba.height) / 120) {
+    try {
+      const rmbg = await runLocalRmbg(buf, mimeType);
+      const parsedCutout = parseDataUrl(rmbg.cutoutDataUrl);
+      if (parsedCutout) {
+        const cutBuf = Buffer.from(parsedCutout.data, 'base64');
+        raw = await RawImage.fromBlob(new Blob([new Uint8Array(cutBuf)], { type: 'image/png' }));
+        rgba = raw.channels === 4 ? raw : raw.rgba();
+      }
+    } catch (e) {
+      console.warn('[Local Turnaround] RMBG prep skipped:', e);
+    }
+  }
+
+  // Resize working canvas to clean 512px max edge for fast crisp projection
+  const maxEdge = 512;
+  const scale = Math.min(1, maxEdge / Math.max(rgba.width, rgba.height));
+  const w = Math.max(64, Math.round(rgba.width * scale));
+  const h = Math.max(64, Math.round(rgba.height * scale));
+  if (w !== rgba.width || h !== rgba.height) {
+    rgba = await rgba.resize(w, h);
+  }
+  const src = rgba.data;
+
+  // Tight foreground bounding box
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (src[(y * w + x) * 4 + 3] >= 120) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX <= minX || maxY <= minY) {
+    minX = 0; maxX = w - 1; minY = 0; maxY = h - 1;
+  }
+  const bw = Math.max(1, maxX - minX + 1);
+  const bh = Math.max(1, maxY - minY + 1);
+
+  // Depth field (best effort; graceful radial depth fallback if model unavailable)
+  let depthGrid = new Float32Array(w * h);
+  try {
+    const df = await computeNormalizedDepthField(rgba);
+    for (let y = 0; y < h; y++) {
+      const dy = Math.min(df.height - 1, Math.floor((y / h) * df.height));
+      for (let x = 0; x < w; x++) {
+        const dx = Math.min(df.width - 1, Math.floor((x / w) * df.width));
+        depthGrid[y * w + x] = df.depth[dy * df.width + dx] / 255;
+      }
+    }
+  } catch {
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const nx = ((x - minX) / bw) * 2 - 1;
+        depthGrid[y * w + x] = Math.sqrt(Math.max(0.05, 1 - nx * nx * 0.75));
+      }
+    }
+  }
+
+  const cat = String(recognition?.category || 'object');
+  const isHumanoid =
+    cat === 'person' || cat === 'anime' || cat === 'game_character' || cat === 'group' || cat === 'toy';
+  const depthRatio = Math.max(
+    0.26,
+    Math.min(0.82, Number(recognition?.estimatedDepthRatio) || (isHumanoid ? 0.5 : 0.6)),
+  );
+
+  // Sample average crown/hair color for rear-head continuity on humanoids
+  const hintCrown = parseHexColor(recognition?.backHints?.hairOrTopColorHex);
+  let crownR = hintCrown ? hintCrown[0] : 42;
+  let crownG = hintCrown ? hintCrown[1] : 40;
+  let crownB = hintCrown ? hintCrown[2] : 46;
+  if (!hintCrown) {
+    let sr = 0, sg = 0, sb = 0, sc = 0;
+    const crownEnd = Math.min(maxY, minY + Math.round(bh * 0.1));
+    for (let y = minY; y <= crownEnd; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const idx = (y * w + x) * 4;
+        if (src[idx + 3] >= 180) {
+          sr += src[idx]; sg += src[idx + 1]; sb += src[idx + 2]; sc++;
+        }
+      }
+    }
+    if (sc > 0) {
+      crownR = sr / sc; crownG = sg / sc; crownB = sb / sc;
+    }
+  }
+
+  const autoCropRect = {
+    left: Math.max(0, Number((minX / w - 0.02).toFixed(4))),
+    top: Math.max(0, Number((minY / h - 0.02).toFixed(4))),
+    right: Math.min(1, Number((maxX / w + 0.02).toFixed(4))),
+    bottom: Math.min(1, Number((maxY / h + 0.02).toFixed(4))),
+  };
+
+  const results: Record<string, any> = {};
+
+  if (angles.includes('back')) {
+    const out = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      const relY = (y - minY) / bh;
+      for (let x = 0; x < w; x++) {
+        const mx = x >= minX && x <= maxX ? maxX - (x - minX) : w - 1 - x;
+        const si = (y * w + mx) * 4;
+        const di = (y * w + x) * 4;
+        const a = src[si + 3];
+        if (a < 8) continue;
+
+        let r = src[si];
+        let g = src[si + 1];
+        let b = src[si + 2];
+        const d = depthGrid[y * w + mx];
+
+        // Soften front-facing skin/face region on humanoids toward rear hair/crown continuity
+        if (isHumanoid && relY >= 0.04 && relY <= 0.25) {
+          const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+          const isSkinTone = r > 110 && r > g * 0.96 && g > b * 0.85 && luma > 95;
+          if (isSkinTone) {
+            const blend = relY < 0.18 ? 0.82 : 0.45;
+            r = r * (1 - blend) + crownR * blend;
+            g = g * (1 - blend) + crownG * blend;
+            b = b * (1 - blend) + crownB * blend;
+          }
+        }
+
+        // Subtle rear-surface ambient shading so back view reads as solid 3D rear
+        const shade = 0.88 + 0.12 * (1 - Math.abs(d - 0.5));
+        out[di] = Math.max(0, Math.min(255, Math.round(r * shade)));
+        out[di + 1] = Math.max(0, Math.min(255, Math.round(g * shade)));
+        out[di + 2] = Math.max(0, Math.min(255, Math.round(b * shade)));
+        out[di + 3] = a;
+      }
+    }
+
+    const backUrl = await rawImageToPngDataUrl(new RawImage(out, w, h, 4));
+    results.back = {
+      angle: 'back',
+      rawDataUrl: backUrl,
+      cutoutDataUrl: backUrl,
+      autoCropRect,
+      modelUsed: 'local-depth-turnaround',
+      source: 'local_estimated',
+    };
+  }
+
+  for (const sideAngle of (['left', 'right'] as const).filter((a) => angles.includes(a))) {
+    const out = new Uint8ClampedArray(w * h * 4);
+    const maxSideWidthPx = Math.max(36, Math.round(Math.min(w * 0.72, Math.max(bw, bh * 0.55) * depthRatio)));
+    const centerX = Math.round(w * 0.5);
+    const facingDir = sideAngle === 'left' ? 1 : -1; // Left 90° faces right (+X); Right -90° faces left (-X)
+
+    let sMinX = w, sMaxX = -1;
+    for (let y = minY; y <= maxY; y++) {
+      let rowMin = w, rowMax = -1;
+      let maxDepth = 0;
+      let sumDepth = 0;
+      let fgCount = 0;
+      const rowPixels: number[] = [];
+
+      for (let x = minX; x <= maxX; x++) {
+        const a = src[(y * w + x) * 4 + 3];
+        if (a >= 120) {
+          if (x < rowMin) rowMin = x;
+          if (x > rowMax) rowMax = x;
+          const d = depthGrid[y * w + x];
+          if (d > maxDepth) maxDepth = d;
+          sumDepth += d;
+          fgCount++;
+          rowPixels.push(x);
+        }
+      }
+      if (fgCount < 2) continue;
+
+      const rowSpanRatio = Math.min(1, (rowMax - rowMin + 1) / Math.max(1, bw));
+      const avgDepth = sumDepth / fgCount;
+      const halfThick = Math.max(
+        6,
+        Math.round(maxSideWidthPx * 0.5 * (0.38 + 0.42 * Math.sqrt(rowSpanRatio) + 0.2 * maxDepth)),
+      );
+      // Slight forward offset on protruding foreground zones (arms/nose/front chest)
+      const forwardShift = Math.round((maxDepth - avgDepth) * maxSideWidthPx * 0.28) * facingDir;
+      const xStart = Math.max(2, centerX - halfThick + forwardShift);
+      const xEnd = Math.min(w - 3, centerX + halfThick + forwardShift);
+
+      if (xStart < sMinX) sMinX = xStart;
+      if (xEnd > sMaxX) sMaxX = xEnd;
+
+      const spanPx = Math.max(1, xEnd - xStart);
+      const flankSampleCount = Math.max(1, Math.min(rowPixels.length, Math.round(rowPixels.length * 0.42)));
+
+      for (let sx = xStart; sx <= xEnd; sx++) {
+        const t = (sx - xStart) / spanPx; // 0..1 across side profile
+        // Front edge of profile samples from center-front; back edge samples from outer flank
+        const frontFrac = facingDir > 0 ? t : 1 - t;
+        const sampleOffset = Math.min(
+          rowPixels.length - 1,
+          Math.max(
+            0,
+            sideAngle === 'left'
+              ? Math.round((1 - frontFrac) * (flankSampleCount - 1))
+              : rowPixels.length - 1 - Math.round((1 - frontFrac) * (flankSampleCount - 1)),
+          ),
+        );
+        const fx = rowPixels[sampleOffset];
+        const si = (y * w + fx) * 4;
+        const di = (y * w + sx) * 4;
+
+        // Cylindrical side shading so side view has natural 3D curvature
+        const cyl = Math.sqrt(Math.max(0.12, 1 - Math.pow(t * 2 - 1, 2)));
+        const shade = 0.78 + 0.24 * cyl;
+        out[di] = Math.max(0, Math.min(255, Math.round(src[si] * shade)));
+        out[di + 1] = Math.max(0, Math.min(255, Math.round(src[si + 1] * shade)));
+        out[di + 2] = Math.max(0, Math.min(255, Math.round(src[si + 2] * shade)));
+        // Crisp anti-aliased edge alpha
+        const edgeDist = Math.min(sx - xStart, xEnd - sx);
+        out[di + 3] = edgeDist < 1 ? 185 : 255;
+      }
+    }
+
+    const sideUrl = await rawImageToPngDataUrl(new RawImage(out, w, h, 4));
+    results[sideAngle] = {
+      angle: sideAngle,
+      rawDataUrl: sideUrl,
+      cutoutDataUrl: sideUrl,
+      autoCropRect:
+        sMaxX > sMinX
+          ? {
+              left: Math.max(0, Number((sMinX / w - 0.02).toFixed(4))),
+              top: autoCropRect.top,
+              right: Math.min(1, Number((sMaxX / w + 0.02).toFixed(4))),
+              bottom: autoCropRect.bottom,
+            }
+          : autoCropRect,
+      modelUsed: 'local-depth-turnaround',
+      source: 'local_estimated',
+    };
+  }
+
+  return results;
+}
+
 interface Cloud3DJob {
   id: string;
   provider: 'tripo' | 'fal' | 'kaggle' | 'hf';
@@ -498,7 +1314,7 @@ const BLUEPRINT_RESPONSE_SCHEMA = {
     title: { type: Type.STRING, description: 'Short descriptive name of the 3D subject.' },
     category: {
       type: Type.STRING,
-      description: 'One of: object, person, weapon, furniture, toy, group',
+      description: 'One of: object, material, anime, game_character, person, animal, weapon, furniture, toy, vehicle, group',
     },
     summary: { type: Type.STRING, description: 'Concise geometric breakdown of the subject.' },
     symmetry: {
@@ -644,7 +1460,7 @@ const ANALYZE_IMAGE_SCHEMA = {
     },
     category: {
       type: Type.STRING,
-      description: 'One of: person, animal, weapon, furniture, toy, object, group',
+      description: 'One of: anime, game_character, person, animal, weapon, furniture, toy, vehicle, material, object, group',
     },
     subjectClass: {
       type: Type.STRING,
@@ -810,30 +1626,128 @@ async function startServer() {
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const models = getVisionModelChain();
     res.json({
       ok: true,
-      model: PRIMARY_MODEL,
-      fallbackModel: FALLBACK_MODEL,
-      apiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+      model: models[0],
+      fallbackModel: models[1] ?? models[0],
+      apiKeyConfigured: Boolean(getValidSecret('GEMINI_API_KEY')),
+      localAiReady: true,
     });
   });
 
   app.get('/api/capabilities', (_req: Request, res: Response) => {
     const cooldownMs = Math.max(0, hfZeroGpuCooldownUntil - Date.now());
+    const visionModels = getVisionModelChain();
+    const fastImageModels = getImageSynthModelChain('balanced');
+    const cinemaImageModels = getImageSynthModelChain('cinema');
     res.json({
-      geminiReady: Boolean(process.env.GEMINI_API_KEY),
+      geminiReady: Boolean(getValidSecret('GEMINI_API_KEY')),
+      geminiModels: {
+        vision: visionModels[0],
+        fallback: visionModels[1] ?? visionModels[0],
+      },
       imageSynthModels: {
-        fast: IMAGE_SYNTH_FAST,
-        cinema: IMAGE_SYNTH_CINEMA,
+        fast: fastImageModels[0],
+        cinema: cinemaImageModels[0],
+      },
+      localAiModels: {
+        backgroundRemoval: 'briaai/RMBG-1.4',
+        depthEstimation: 'onnx-community/depth-anything-v2-small',
+        visionClassifier: LOCAL_CLIP_MODEL,
+        localTurnaround: true,
       },
       cloudProviders: {
-        tripo: Boolean(process.env.TRIPO_API_KEY),
-        fal: Boolean(process.env.FAL_KEY),
-        kaggle: Boolean(process.env.KAGGLE_3D_URL?.trim()),
-        hf: Boolean(process.env.HF_TOKEN),
+        tripo: Boolean(getValidSecret('TRIPO_API_KEY')),
+        fal: Boolean(getValidSecret('FAL_KEY')),
+        kaggle: Boolean(getValidSecret('KAGGLE_3D_URL')),
+        hf: Boolean(getValidSecret('HF_TOKEN')),
       },
       hfZeroGpuCooldownSec: Math.ceil(cooldownMs / 1000),
     });
+  });
+
+  const EDITABLE_ENV_KEYS = [
+    'GEMINI_API_KEY',
+    'HF_TOKEN',
+    'KAGGLE_3D_URL',
+    'KAGGLE_3D_TOKEN',
+    'TRIPO_API_KEY',
+    'FAL_KEY',
+    'GEMINI_MODEL',
+    'GEMINI_IMAGE_MODEL',
+  ] as const;
+
+  app.get('/api/settings', (_req: Request, res: Response) => {
+    const status: Record<string, { configured: boolean; masked: string }> = {};
+    for (const key of EDITABLE_ENV_KEYS) {
+      const val =
+        key === 'GEMINI_MODEL' || key === 'GEMINI_IMAGE_MODEL'
+          ? (process.env[key] ?? '').trim()
+          : getValidSecret(key);
+      status[key] = {
+        configured: Boolean(val),
+        masked:
+          key === 'KAGGLE_3D_URL' || key === 'GEMINI_MODEL' || key === 'GEMINI_IMAGE_MODEL'
+            ? val
+            : maskSecret(val),
+      };
+    }
+    res.json({ settings: status });
+  });
+
+  app.post('/api/settings', (req: Request, res: Response) => {
+    try {
+      const incoming = req.body?.settings;
+      if (!incoming || typeof incoming !== 'object') {
+        res.status(400).json({ error: 'settings object is required.' });
+        return;
+      }
+
+      const updates: Record<string, string | null> = {};
+      for (const key of EDITABLE_ENV_KEYS) {
+        if (!(key in incoming)) continue;
+        const rawVal = incoming[key];
+        if (rawVal === null || rawVal === '') {
+          updates[key] = null;
+          delete process.env[key];
+        } else if (typeof rawVal === 'string') {
+          const clean = rawVal.trim();
+          if (!clean) continue;
+          if (key !== 'GEMINI_MODEL' && key !== 'GEMINI_IMAGE_MODEL' && PLACEHOLDER_SECRET_RE.test(clean)) {
+            res.status(400).json({ error: `${key} appears to be a placeholder value, not a real key.` });
+            return;
+          }
+          updates[key] = clean;
+          process.env[key] = clean;
+        }
+      }
+
+      if (Object.keys(updates).length > 0) {
+        upsertEnvFile(updates);
+        geminiResponseCache.clear();
+        hfZeroGpuCooldownUntil = 0;
+      }
+
+      const status: Record<string, { configured: boolean; masked: string }> = {};
+      for (const key of EDITABLE_ENV_KEYS) {
+        const val =
+          key === 'GEMINI_MODEL' || key === 'GEMINI_IMAGE_MODEL'
+            ? (process.env[key] ?? '').trim()
+            : getValidSecret(key);
+        status[key] = {
+          configured: Boolean(val),
+          masked:
+            key === 'KAGGLE_3D_URL' || key === 'GEMINI_MODEL' || key === 'GEMINI_IMAGE_MODEL'
+              ? val
+              : maskSecret(val),
+        };
+      }
+      res.json({ ok: true, settings: status });
+    } catch (err: unknown) {
+      const { status, message } = parseUpstreamError(err);
+      res.status(status).json({ error: message });
+    }
   });
 
   // Downloadable 1-click Kaggle Free GPU (30h/wk NVIDIA T4x2) 3D Worker Notebook
@@ -1075,6 +1989,7 @@ async function startServer() {
         validAngles.join(','),
         String(qualityTier),
         String(prompt),
+        getValidSecret('GEMINI_API_KEY') ? 'gemini' : 'local',
       ]);
       const cachedSynth = getCachedGemini<{ views: Record<string, unknown> }>(synthCacheKey);
       if (cachedSynth) {
@@ -1082,8 +1997,29 @@ async function startServer() {
         return;
       }
 
+      const rawFrontBuf = Buffer.from(parsed.data, 'base64');
+
+      // If no valid Gemini API key is configured, immediately run local Depth-Anything-V2 4-view turnaround!
+      if (!getValidSecret('GEMINI_API_KEY')) {
+        const localViews = await synthesizeLocalDepthTurnaround(
+          rawFrontBuf,
+          parsed.mimeType,
+          validAngles,
+          recognition,
+        );
+        const payload = {
+          views: localViews,
+          mode: 'local_fallback',
+          fallbackNotice:
+            'Synthesized locally using Depth-Anything-V2 + RMBG-1.4 (offline mode). Add a free GEMINI_API_KEY in Settings for photorealistic AI turnaround.',
+        };
+        setCachedGemini(synthCacheKey, payload);
+        res.json(payload);
+        return;
+      }
+
       const ai = getGeminiClient();
-      const shrunkFront = await shrinkForGemini(Buffer.from(parsed.data, 'base64'), parsed.mimeType, 768);
+      const shrunkFront = await shrinkForGemini(rawFrontBuf, parsed.mimeType, 768);
       const subjectLabel =
         String(recognition?.subjectName || prompt || 'the 3D subject').trim();
       const subjectClass = String(recognition?.subjectClass || recognition?.category || '3D asset');
@@ -1098,9 +2034,7 @@ async function startServer() {
         ? recognition.materialPalette.join(', ')
         : '';
 
-      // Cost safeguard: NEVER silently escalate from low-cost flash-lite-image to expensive nano-banana-2.1!
-      const modelsToUse =
-        qualityTier === 'cinema' ? [IMAGE_SYNTH_CINEMA, IMAGE_SYNTH_FAST] : [IMAGE_SYNTH_FAST];
+      const modelsToUse = getImageSynthModelChain(String(qualityTier));
 
       // Helper: horizontally mirror an image buffer in pixel space (Left <-> Right)
       const flipImageHorizontal = async (
@@ -1245,10 +2179,11 @@ async function startServer() {
 
         for (const modelName of modelsToTry) {
           try {
-            const config =
-              modelName === IMAGE_SYNTH_CINEMA
-                ? { imageConfig: { aspectRatio: '1:1', imageSize: '1K' } }
-                : { imageConfig: { aspectRatio: '1:1' } };
+            const isProCinema = /pro-image|nano-banana/i.test(modelName);
+            const config = {
+              responseModalities: ['TEXT', 'IMAGE'],
+              imageConfig: isProCinema ? { aspectRatio: '1:1', imageSize: '1K' } : { aspectRatio: '1:1' },
+            };
 
             // For Back 180°, pass ONLY the horizontally-mirrored full-color Front image so Gemini rotates
             // every character 180° IN PLACE without ever swapping Left <-> Right!
@@ -1346,14 +2281,17 @@ async function startServer() {
               cutoutDataUrl,
               autoCropRect,
               modelUsed: modelName,
+              source: 'ai_synthesized' as const,
             };
           } catch (err) {
             lastErr = err;
             const info = parseUpstreamError(err);
+            const rawMsg = err instanceof Error ? err.message : String(err ?? '');
             console.warn(
               `[/api/synthesize-views] ${angle} failed on ${modelName} (${info.status}): ${info.message}`,
             );
-            if (!info.isTransient && info.status !== 404) {
+            const isAuthErr = /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(rawMsg);
+            if (isAuthErr) {
               break;
             }
           }
@@ -1371,27 +2309,58 @@ async function startServer() {
       const views: Record<string, unknown> = {};
       let okCount = 0;
       let firstError: string | null = null;
-      let firstErrorStatus = 500;
+      const failedAngles: Array<'back' | 'left' | 'right'> = [];
 
       for (const item of settled) {
         views[item.angle] = item;
         if ('cutoutDataUrl' in item && item.cutoutDataUrl) {
           okCount++;
-        } else if ('error' in item && item.error && !firstError) {
-          firstError = String(item.error);
-          firstErrorStatus = Number(item.status || 500);
+        } else {
+          failedAngles.push(item.angle);
+          if ('error' in item && item.error && !firstError) {
+            firstError = String(item.error);
+          }
+        }
+      }
+
+      // Automatically fill any failed Gemini angles using local Depth-Anything-V2 orthographic synthesis
+      if (failedAngles.length > 0) {
+        try {
+          const localFill = await synthesizeLocalDepthTurnaround(
+            rawFrontBuf,
+            parsed.mimeType,
+            failedAngles,
+            recognition,
+          );
+          for (const fa of failedAngles) {
+            if (localFill[fa]) {
+              views[fa] = localFill[fa];
+              okCount++;
+            }
+          }
+        } catch (localErr) {
+          console.warn('[/api/synthesize-views] Local depth fallback also failed:', localErr);
         }
       }
 
       if (okCount === 0 && firstError) {
-        res.status(firstErrorStatus).json({ error: firstError, views });
+        res.status(502).json({ error: firstError, views });
         return;
       }
 
-      if (okCount === validAngles.length) {
-        setCachedGemini(synthCacheKey, { views });
+      const payload = {
+        views,
+        mode: failedAngles.length === 0 ? 'gemini_ai' : 'local_fallback',
+        ...(firstError
+          ? {
+              fallbackNotice: `Gemini image synthesis unavailable (${firstError}). Completed with local Depth-Anything-V2 turnaround — check your GEMINI_API_KEY in Settings.`,
+            }
+          : {}),
+      };
+      if (failedAngles.length === 0 && okCount === validAngles.length) {
+        setCachedGemini(synthCacheKey, payload);
       }
-      res.json({ views });
+      res.json(payload);
     } catch (err: unknown) {
       const { status, message } = parseUpstreamError(err);
       console.error('[/api/synthesize-views] error:', err);
@@ -1427,8 +2396,7 @@ async function startServer() {
 
       const ai = getGeminiClient();
       const shrunkIso = await shrinkForGemini(Buffer.from(parsed.data, 'base64'), parsed.mimeType, 768);
-      const modelsToTryIso =
-        qualityTier === 'cinema' ? [IMAGE_SYNTH_CINEMA, IMAGE_SYNTH_FAST] : [IMAGE_SYNTH_FAST];
+      const modelsToTryIso = getImageSynthModelChain(String(qualityTier));
 
       const othersList = Array.isArray(otherSubjects) && otherSubjects.length > 0
         ? `COMPLETELY REMOVE these other people/objects from the image: ${otherSubjects.map((o: { name?: string }) => o.name).filter(Boolean).join(', ')}.`
@@ -1456,10 +2424,11 @@ async function startServer() {
       let lastErr: unknown = null;
       for (const modelName of modelsToTryIso) {
         try {
-          const config =
-            modelName === IMAGE_SYNTH_CINEMA
-              ? { imageConfig: { aspectRatio: '1:1', imageSize: '1K' } }
-              : { imageConfig: { aspectRatio: '1:1' } };
+          const isProCinema = /pro-image|nano-banana/i.test(modelName);
+          const config = {
+            responseModalities: ['TEXT', 'IMAGE'],
+            imageConfig: isProCinema ? { aspectRatio: '1:1', imageSize: '1K' } : { aspectRatio: '1:1' },
+          };
 
           const response = await ai.models.generateContent({
             model: modelName,
@@ -1541,18 +2510,20 @@ async function startServer() {
       const parsedRight = typeof rightDataUrl === 'string' ? parseDataUrl(rightDataUrl) : null;
       const hasMultiViews = Boolean(parsedBack || parsedLeft || parsedRight);
 
-      const kaggleBaseUrl = (process.env.KAGGLE_3D_URL || '').trim().replace(/\/+$/, '');
+      const kaggleBaseUrl = getValidSecret('KAGGLE_3D_URL').replace(/\/+$/, '');
       const hasKaggle = Boolean(kaggleBaseUrl);
-      const hasHf = Boolean(process.env.HF_TOKEN);
+      const hasHf = Boolean(getValidSecret('HF_TOKEN'));
+      const hasTripo = Boolean(getValidSecret('TRIPO_API_KEY'));
+      const hasFal = Boolean(getValidSecret('FAL_KEY'));
 
       let chosen: 'tripo' | 'fal' | 'kaggle' | 'hf' | null = null;
-      if (provider === 'tripo' && process.env.TRIPO_API_KEY) chosen = 'tripo';
-      else if (provider === 'fal' && process.env.FAL_KEY) chosen = 'fal';
+      if (provider === 'tripo' && hasTripo) chosen = 'tripo';
+      else if (provider === 'fal' && hasFal) chosen = 'fal';
       else if (provider === 'kaggle' && hasKaggle) chosen = 'kaggle';
       else if (provider === 'hf' && hasHf) chosen = 'hf';
       else if (provider === 'auto') {
-        if (process.env.TRIPO_API_KEY) chosen = 'tripo';
-        else if (process.env.FAL_KEY) chosen = 'fal';
+        if (hasTripo) chosen = 'tripo';
+        else if (hasFal) chosen = 'fal';
         else if (hasKaggle) chosen = 'kaggle';
         else if (hasHf) chosen = 'hf';
       }
@@ -1601,8 +2572,9 @@ async function startServer() {
               );
             }
             const kHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-            if (process.env.KAGGLE_3D_TOKEN?.trim()) {
-              kHeaders.Authorization = `Bearer ${process.env.KAGGLE_3D_TOKEN.trim()}`;
+            const kaggleToken = getValidSecret('KAGGLE_3D_TOKEN');
+            if (kaggleToken) {
+              kHeaders.Authorization = `Bearer ${kaggleToken}`;
             }
             const endpoint = kaggleBaseUrl.endsWith('/generate-3d')
               ? kaggleBaseUrl
@@ -1684,7 +2656,7 @@ async function startServer() {
       }
 
       if (chosen === 'tripo') {
-        const apiKey = process.env.TRIPO_API_KEY!;
+        const apiKey = getValidSecret('TRIPO_API_KEY');
         const imgBuf = Buffer.from(parsed.data, 'base64');
         const ext = parsed.mimeType.includes('png') ? 'png' : 'jpg';
         const form = new FormData();
@@ -1741,7 +2713,7 @@ async function startServer() {
       }
 
       if (chosen === 'fal') {
-        const falKey = process.env.FAL_KEY!;
+        const falKey = getValidSecret('FAL_KEY');
         const octree = qualityTier === 'cinema' ? 384 : qualityTier === 'fast' ? 192 : 256;
         const steps = qualityTier === 'fast' ? 28 : 50;
 
@@ -1794,7 +2766,7 @@ async function startServer() {
       // 2. TRELLIS (multi-view structured latent diffusion -> textured .glb)
       // 3. Hunyuan3D-2.1 (PBR textured multi-view .glb)
       // 4. Hunyuan3D-2 (standard single/multi-view .glb)
-      const hfToken = process.env.HF_TOKEN!;
+      const hfToken = getValidSecret('HF_TOKEN');
       const hfHeaders: Record<string, string> = { Authorization: `Bearer ${hfToken}` };
 
       const hfJob: Cloud3DJob = {
@@ -2413,7 +3385,7 @@ async function startServer() {
 
       if (job.provider === 'tripo') {
         const r = await fetch(`https://openapi.tripo3d.ai/v3/tasks/${job.upstreamId}`, {
-          headers: { Authorization: `Bearer ${process.env.TRIPO_API_KEY}` },
+          headers: { Authorization: `Bearer ${getValidSecret('TRIPO_API_KEY')}` },
         });
         const j = (await r.json()) as {
           data?: {
@@ -2443,7 +3415,7 @@ async function startServer() {
           job.status = 'running';
         }
       } else if (job.provider === 'fal') {
-        const falKey = process.env.FAL_KEY!;
+        const falKey = getValidSecret('FAL_KEY');
         const sRes = await fetch(job.statusUrl!, {
           headers: { Authorization: `Key ${falKey}` },
         });
@@ -2508,10 +3480,12 @@ async function startServer() {
         return;
       }
       const headers: Record<string, string> = {};
-      if (job.provider === 'hf' && process.env.HF_TOKEN) {
-        headers.Authorization = `Bearer ${process.env.HF_TOKEN}`;
-      } else if (job.provider === 'kaggle' && process.env.KAGGLE_3D_TOKEN?.trim()) {
-        headers.Authorization = `Bearer ${process.env.KAGGLE_3D_TOKEN.trim()}`;
+      const hfTok = getValidSecret('HF_TOKEN');
+      const kagTok = getValidSecret('KAGGLE_3D_TOKEN');
+      if (job.provider === 'hf' && hfTok) {
+        headers.Authorization = `Bearer ${hfTok}`;
+      } else if (job.provider === 'kaggle' && kagTok) {
+        headers.Authorization = `Bearer ${kagTok}`;
       }
       const upstream = await fetch(job.glbUrl!, { headers });
       if (!upstream.ok) {
@@ -2544,57 +3518,11 @@ async function startServer() {
       const buf = Buffer.from(parsed.data, 'base64');
       const rawImg = await RawImage.fromBlob(new Blob([new Uint8Array(buf)], { type: parsed.mimeType }));
       const rgbaImg = rawImg.channels === 4 ? rawImg : rawImg.rgba();
-      const w = rgbaImg.width;
-      const h = rgbaImg.height;
-      const total = w * h;
 
-      // Composite transparent pixels over clean neutral backdrop so background doesn't bias foreground depth
-      const rgbClean = new Uint8ClampedArray(total * 3);
-      const src = rgbaImg.data;
-      const hasTransparency = (() => {
-        for (let i = 0; i < total; i += 7) {
-          if (src[i * 4 + 3] < 240) return true;
-        }
-        return false;
-      })();
-
-      for (let i = 0; i < total; i++) {
-        const a = hasTransparency ? src[i * 4 + 3] / 255 : 1;
-        rgbClean[i * 3] = Math.round(src[i * 4] * a + 235 * (1 - a));
-        rgbClean[i * 3 + 1] = Math.round(src[i * 4 + 1] * a + 235 * (1 - a));
-        rgbClean[i * 3 + 2] = Math.round(src[i * 4 + 2] * a + 235 * (1 - a));
-      }
-
-      const depthEst = await getDepthPipeline();
-      const depthOut = await depthEst(new RawImage(rgbClean, w, h, 3));
-      const depthRaw: RawImage = depthOut.depth;
-      const dData = depthRaw.data;
-      const dw = depthRaw.width;
-      const dh = depthRaw.height;
-
-      // Normalize foreground depth strictly within opaque foreground pixels to maximize 3D relief dynamic range
-      const alphaAtDepth = hasTransparency
-        ? (await rgbaImg.resize(dw, dh)).data
-        : null;
-
-      let minD = 255;
-      let maxD = 0;
-      for (let i = 0; i < dw * dh; i++) {
-        if (alphaAtDepth && alphaAtDepth[i * 4 + 3] < 128) continue;
-        const v = dData[i];
-        if (v < minD) minD = v;
-        if (v > maxD) maxD = v;
-      }
-      if (maxD <= minD + 4) {
-        minD = 0;
-        maxD = 255;
-      }
-
+      const { depth, width: dw, height: dh } = await computeNormalizedDepthField(rgbaImg);
       const normRgba = new Uint8ClampedArray(dw * dh * 4);
-      const span = Math.max(1, maxD - minD);
       for (let i = 0; i < dw * dh; i++) {
-        const fg = !alphaAtDepth || alphaAtDepth[i * 4 + 3] >= 96;
-        const norm = fg ? Math.max(0, Math.min(255, Math.round(((dData[i] - minD) / span) * 255))) : 0;
+        const norm = depth[i];
         normRgba[i * 4] = norm;
         normRgba[i * 4 + 1] = norm;
         normRgba[i * 4 + 2] = norm;
@@ -2623,9 +3551,11 @@ async function startServer() {
         return;
       }
 
+      const hasGemini = Boolean(getValidSecret('GEMINI_API_KEY'));
       const anCacheKey = cacheKeyFromParts('analyze-image', [
         parsed.data.slice(0, 64),
         String(parsed.data.length),
+        hasGemini ? 'gemini' : 'local_clip',
       ]);
       const cachedAn = getCachedGemini<{ recognition: unknown }>(anCacheKey);
       if (cachedAn) {
@@ -2633,42 +3563,59 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
-      const shrunkAn = await shrinkForGemini(Buffer.from(parsed.data, 'base64'), parsed.mimeType, 640);
-      const { response } = await generateWithFallback(ai, {
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: shrunkAn.mimeType,
-                data: shrunkAn.data,
-              },
-            },
-            {
-              text: `Analyze this uploaded image in depth for true 360-degree 3D room & character reconstruction across ANY subject type (real person, anime/game character, multi-character scene, animal, toy/figurine, household furniture, archery/weapon, or everyday material object):
+      const rawBuf = Buffer.from(parsed.data, 'base64');
+
+      // Primary: Rich Gemini Vision identification when GEMINI_API_KEY is configured
+      if (hasGemini) {
+        try {
+          const ai = getGeminiClient();
+          const shrunkAn = await shrinkForGemini(rawBuf, parsed.mimeType, 640);
+          const { response, modelUsed } = await generateWithFallback(ai, {
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: shrunkAn.mimeType,
+                    data: shrunkAn.data,
+                  },
+                },
+                {
+                  text: `Analyze this uploaded image in depth for true 360-degree 3D room & character reconstruction across ANY subject type (real person, anime character, video game character, multi-character scene, animal, toy/figurine, vehicle/mech, household furniture, archery/weapon, raw material specimen, or everyday object):
 1. ROOM & PEOPLE DETECTION FIRST: Count every distinct person, character, or standalone hero object in the image! Populate roomContext and detectedSubjects (1 entry for solo subjects; 2-4 SEPARATE entries if multiple people/characters appear, e.g. foreground Male Fighter with xOffset=+0.22, zOffset=+0.26, depthLayer="foreground" AND background Female Fighter with xOffset=-0.26, zOffset=-0.30, depthLayer="background"!). NEVER merge two separate people into one detectedSubjects entry. For EACH person, carefully inspect and fill:
    - bodyBuild: exact physique & frame proportions (e.g., "slim, fit, lean athletic feminine frame with narrow waist and toned slender arms — NOT bulky" vs "broad-shouldered, sturdy muscular male build").
    - hairDescription: exact hairstyle, color, length, parting, and how it falls across the back of the head/neck/shoulders (e.g., "sleek straight jet-black shoulder-length hair falling neatly over upper back" vs "short dark buzzcut").
-2. Identify the exact subjectName, category (person/animal/weapon/furniture/toy/object/group), subjectClass, and materialPalette.
-3. Write a precise anatomyAndStructure breakdown of the 3D spatial layout (heads, hands, limbs, clothing layers, legs/tails/straps, weapons/accessories) and realistic estimatedDepthRatio (0.22 for thin flat items up to 0.90 for deep chairs/animals/multi-character scenes).
+2. Identify the exact subjectName, category (anime/game_character/person/animal/weapon/furniture/toy/vehicle/material/object/group), subjectClass, and materialPalette.
+3. Write a precise anatomyAndStructure breakdown of the 3D spatial layout (heads, hands, limbs, clothing layers, legs/tails/straps, weapons/accessories) and realistic estimatedDepthRatio (0.22 for thin flat items up to 0.90 for deep chairs/animals/vehicles/multi-character scenes).
 4. Write an explicit backViewDescription describing what MUST appear from 180 degrees behind (e.g., back of buzzcut head, continuous snakeskin jacket back, back of black bob hair and black leather back — remembering left & right swap when viewed from behind!)—never copying a front face or front chest onto the back!
 5. Write an explicit sideProfileDescription describing the 90-degree left and right profiles (face/nose profile, forearm clearance in front of torso, shoulder thickness, rear figure separation).
 6. Provide tight subjectBbox [ymin, xmin, ymax, xmax] (0..1000) enclosing 100% of ALL foreground subject(s) with zero clipping, accurate foregroundPolygons, detailed depthLayers with depthBoost (0.7..1.45) and zOffset (-0.32..+0.32), bgHintColors, fgHintColors, and backHints.`,
+                },
+              ],
             },
-          ],
-        },
-        responseSchema: ANALYZE_IMAGE_SCHEMA,
-        thinkingLevel: ThinkingLevel.MINIMAL,
-      });
+            responseSchema: ANALYZE_IMAGE_SCHEMA,
+            thinkingLevel: ThinkingLevel.MINIMAL,
+          });
 
-      const rawText = (response.text ?? '').trim();
-      if (!rawText) {
-        res.status(502).json({ error: 'Vision analyzer returned an empty result.' });
-        return;
+          const rawText = (response.text ?? '').trim();
+          if (rawText) {
+            const recognition = {
+              ...JSON.parse(rawText),
+              recognitionSource: 'gemini_vision' as const,
+              modelUsed,
+            };
+            const out = { recognition };
+            setCachedGemini(anCacheKey, out);
+            res.json(out);
+            return;
+          }
+        } catch (gemErr) {
+          console.warn('[/api/analyze-image] Gemini Vision unavailable, falling back to local CLIP AI:', gemErr);
+        }
       }
 
-      const recognition = JSON.parse(rawText);
-      const out = { recognition };
+      // Free Local AI Fallback: Neural CLIP Zero-Shot Vision Classifier (works offline at $0!)
+      const localRecognition = await runLocalClipRecognition(rawBuf, parsed.mimeType);
+      const out = { recognition: localRecognition };
       setCachedGemini(anCacheKey, out);
       res.json(out);
     } catch (err: unknown) {
