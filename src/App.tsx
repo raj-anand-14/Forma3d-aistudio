@@ -31,14 +31,12 @@ import {
   RotateCcw,
   RotateCw,
   Scissors,
-  Settings,
   SlidersHorizontal,
   Sparkles,
   Trash2,
   Undo2,
   Upload,
   Wand2,
-  X,
 } from 'lucide-react';
 import { SAMPLE_PRESETS } from './data/presets';
 import { buildBlueprintGroup } from './engine/meshBuilder';
@@ -157,10 +155,10 @@ async function safeJsonResponse<T = any>(res: Response): Promise<T | null> {
 }
 
 const RAIL_ITEMS: Array<{ id: StudioToolTab; label: string; icon: typeof Box }> = [
-  { id: 'image', label: 'Image', icon: ImageIcon },
   { id: 'model', label: 'Model', icon: Box },
+  { id: 'image', label: 'Image', icon: ImageIcon },
   { id: 'segment', label: 'Segment', icon: Scissors },
-  { id: 'retopo', label: 'Retopology', icon: Grid2x2 },
+  { id: 'retopo', label: 'Retopo', icon: Grid2x2 },
   { id: 'uv', label: 'Smart UV', icon: Layers },
   { id: 'texture', label: 'Texture', icon: Paintbrush },
   { id: 'rig', label: 'Rig', icon: Bone },
@@ -173,18 +171,14 @@ export default function App() {
 
   // Navigation & drawers
   const [topSection, setTopSection] = useState<TopSection>('workspace');
-  const [activeTool, setActiveTool] = useState<StudioToolTab>('image');
+  const [activeTool, setActiveTool] = useState<StudioToolTab>('model');
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [samplesOpen, setSamplesOpen] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [cropPadding, setCropPadding] = useState(6);
-  const [backSideMode, setBackSideMode] = useState<'object' | 'person'>('person');
   const [synthNotice, setSynthNotice] = useState<string | null>(null);
   const [apiReady, setApiReady] = useState<boolean | null>(null);
   const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
-  const genCancelRef = useRef(false);
 
   // Generation settings (Auto Best + H3.5 Cinema quality default)
   const [engine, setEngine] = useState<GenerationEngine>('auto');
@@ -199,7 +193,7 @@ export default function App() {
   // Image inputs, AI recognition, 4-View turnaround studio & non-destructive edits
   const [frontImage, setFrontImage] = useState<string | null>(SAMPLE_PRESETS[0].imageUrl);
   const [editedFrontImage, setEditedFrontImage] = useState<string | null>(SAMPLE_PRESETS[0].imageUrl);
-  const [hasCustomPhoto, setHasCustomPhoto] = useState(true);
+  const [hasCustomPhoto, setHasCustomPhoto] = useState(false);
   const [customModelGenerated, setCustomModelGenerated] = useState(false);
   const [, setImagePrepConfirmed] = useState(true);
   const [isAnalyzingImage, setIsAnalyzingImage] = useState(false);
@@ -327,16 +321,6 @@ export default function App() {
   useEffect(() => {
     void refreshCapabilities();
   }, [refreshCapabilities]);
-
-  // Live elapsed-seconds ticker during 3D generation
-  useEffect(() => {
-    if (!isGenerating) return;
-    const started = Date.now();
-    const timer = window.setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - started) / 1000));
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [isGenerating]);
 
   // Push new blueprint onto undo/redo stack
   const pushBlueprint = useCallback(
@@ -797,19 +781,6 @@ export default function App() {
     }
   }, [frontImage, isRemovingBg, neuralAutoCropRect, recognition, computeSubjectCropRect, runNeuralRemoveBgRequest]);
 
-  const applyPadToRect = useCallback(
-    (rect: CropRect): CropRect => {
-      const p = Math.max(0, Math.min(0.25, cropPadding / 100));
-      return {
-        left: Math.max(0, Number((rect.left - p).toFixed(4))),
-        top: Math.max(0, Number((rect.top - p).toFixed(4))),
-        right: Math.min(1, Number((rect.right + p).toFixed(4))),
-        bottom: Math.min(1, Number((rect.bottom + p).toFixed(4))),
-      };
-    },
-    [cropPadding],
-  );
-
   const handleOneClickPrepAndUnlock = useCallback(async () => {
     if (!frontImage || isRemovingBg) return;
     if (imgSettings.neuralCutoutUrl && neuralAutoCropRect) {
@@ -817,7 +788,7 @@ export default function App() {
         ...s,
         bgRemoved: true,
         maskMode: 'ai_foreground',
-        cropRect: applyPadToRect(neuralAutoCropRect),
+        cropRect: neuralAutoCropRect,
         cropZoom: 1.0,
       }));
       setImagePrepConfirmed(true);
@@ -832,7 +803,7 @@ export default function App() {
         maskMode: 'ai_foreground',
         neuralCutoutUrl: result.cutoutDataUrl,
         neuralDepthUrl: null,
-        cropRect: applyPadToRect(result.autoCropRect),
+        cropRect: result.autoCropRect,
         cropZoom: 1.0,
       }));
     } else {
@@ -854,7 +825,6 @@ export default function App() {
     imgSettings.cropRect,
     neuralAutoCropRect,
     recognition,
-    applyPadToRect,
     computeSubjectCropRect,
     runNeuralRemoveBgRequest,
   ]);
@@ -1277,12 +1247,11 @@ export default function App() {
     }
 
     const tStart = performance.now();
-    genCancelRef.current = false;
     setGenError(null);
     setIsGenerating(true);
     setElapsedSec(0);
-    setGenProgress(6);
-    setGenStage('Connecting to free GPU 3D diffusion (TRELLIS / TripoSG / Hunyuan3D-2)...');
+    setGenProgress(8);
+    setGenStage('Preparing clean background-free subject...');
 
     const isExplicitCloud =
       activeEngine === 'tripo_cloud' ||
@@ -1621,7 +1590,6 @@ export default function App() {
           '',
         );
 
-        if (genCancelRef.current) return;
         const cloudBp: Blueprint3D = {
           id: `cloud3d_${Date.now()}`,
           title: activeRec?.subjectName || targetPrompt.trim() || `${providerLabel} 3D Model`,
@@ -1761,7 +1729,6 @@ export default function App() {
         setGenProgress(88);
         setGenStage('Carving watertight 4-View SDF mesh & 4-direction PBR atlas...');
 
-        if (genCancelRef.current) return;
         const sdfBp: Blueprint3D = {
           id: `sdf360_${Date.now()}`,
           title: recognition?.subjectName || targetPrompt.trim() || '360° Neural 3D Model',
@@ -2074,29 +2041,23 @@ export default function App() {
   }, [partStates]);
 
   return (
-    <div className="h-screen w-full flex flex-col bg-[#080d14] text-[#eceef2] overflow-hidden">
-      {/* Top Bar — Forma3D Enterprise Style */}
-      <header className="h-14 shrink-0 px-4 border-b border-white/8 bg-[#0b1018] flex items-center justify-between gap-4">
-        {/* Zone 1: Brand + Enterprise Badge + Active Workspace Pill */}
-        <div className="flex items-center gap-3 shrink-0">
-          <a
-            href="#workspace"
-            onClick={(e) => {
-              e.preventDefault();
-              setTopSection('workspace');
-              setSamplesOpen(false);
-              setPipelineOpen(false);
-            }}
-            className="flex items-center gap-2 font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
-          >
-            <span className="w-6 h-6 rounded-lg bg-gradient-to-br from-cyan-400 to-indigo-500 flex items-center justify-center shadow">
-              <Box className="w-3.5 h-3.5 text-[#061018]" />
-            </span>
-            Forma3D
-          </a>
-          <span className="hidden sm:inline-flex px-2 py-0.5 rounded-full bg-teal-500/12 border border-teal-400/30 text-[10px] font-semibold tracking-wider text-teal-300 uppercase">
-            ENTERPRISE
-          </span>
+    <div className="h-screen w-full flex flex-col bg-[#0d0f13] text-[#eceef2] overflow-hidden">
+      {/* Top Bar — Strict 3-Zone Contract */}
+      <header className="h-14 shrink-0 px-5 border-b border-white/8 bg-[#11141c] flex items-center justify-between gap-8">
+        {/* Zone 1: Single-line Wordmark */}
+        <a
+          href="#workspace"
+          onClick={(e) => {
+            e.preventDefault();
+            setTopSection('workspace');
+          }}
+          className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+        >
+          Forma3D Studio
+        </a>
+
+        {/* Zone 2: 4 Single-line Navigation Links */}
+        <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-400">
           <button
             type="button"
             onClick={() => {
@@ -2104,18 +2065,12 @@ export default function App() {
               setSamplesOpen(false);
               setPipelineOpen(false);
             }}
-            className={`px-3 py-1 rounded-full text-xs font-medium border transition-colors whitespace-nowrap ${
-              topSection === 'workspace' && !samplesOpen && !pipelineOpen
-                ? 'bg-teal-500/15 border-teal-400/40 text-teal-200'
-                : 'border-white/10 text-slate-400 hover:text-white'
+            className={`hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+              topSection === 'workspace' && !samplesOpen && !pipelineOpen ? 'text-white' : ''
             }`}
           >
-            3D Workspace
+            Workspace
           </button>
-        </div>
-
-        {/* Zone 2: Clean Single-line Navigation Links */}
-        <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-slate-400">
           <button
             type="button"
             onClick={() => {
@@ -2127,20 +2082,7 @@ export default function App() {
               samplesOpen ? 'text-white' : ''
             }`}
           >
-            Assets
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTopSection('pipeline');
-              setPipelineOpen(true);
-              setSamplesOpen(false);
-            }}
-            className={`hover:text-white transition-colors whitespace-nowrap shrink-0 ${
-              pipelineOpen ? 'text-white' : ''
-            }`}
-          >
-            Docs
+            Samples
           </button>
           <button
             type="button"
@@ -2157,50 +2099,42 @@ export default function App() {
           >
             3D Print
           </button>
-          <a
-            href="https://github.com/raj-anand-14/Forma3d-aistudio"
-            target="_blank"
-            rel="noreferrer"
-            className="hover:text-white transition-colors whitespace-nowrap shrink-0"
-          >
-            GitHub
-          </a>
-        </nav>
-
-        {/* Zone 3: Inspector Toggle, Settings & Primary Action */}
-        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setInspectorOpen((v) => !v)}
-            title="Toggle Transform & Mesh Hierarchy Inspector"
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-              inspectorOpen
-                ? 'bg-teal-500/15 border-cyan-400/40 text-cyan-200'
-                : 'bg-[#141b26] hover:bg-[#1c2635] border-white/10 text-slate-300'
+            onClick={() => {
+              setTopSection('pipeline');
+              setPipelineOpen(true);
+              setSamplesOpen(false);
+            }}
+            className={`hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+              pipelineOpen ? 'text-white' : ''
             }`}
           >
-            <Layers className="w-3.5 h-3.5 text-cyan-300" />
-            <span className="hidden md:inline">Inspector</span>
+            Pipeline
           </button>
+        </nav>
+
+        {/* Zone 3: Settings & Primary Action */}
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
             title="Configure free Gemini, Hugging Face, and Kaggle GPU keys"
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#141b26] hover:bg-[#1c2635] border border-white/10 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#181c27] hover:bg-[#222838] border border-white/10 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
           >
             <span
               className={`w-2 h-2 rounded-full ${
                 apiReady ? 'bg-teal-400' : 'bg-amber-400'
               }`}
             />
-            <KeyRound className="w-3.5 h-3.5 text-cyan-300" />
+            <KeyRound className="w-3.5 h-3.5 text-teal-300" />
             <span className="hidden sm:inline">API Keys</span>
           </button>
           <button
             type="button"
             onClick={() => handleExport('glb')}
             disabled={!!exportBusy}
-            className="flex items-center gap-2 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-indigo-500 hover:from-cyan-300 hover:to-indigo-400 text-[#061018] text-xs font-semibold transition-all whitespace-nowrap shrink-0 disabled:opacity-50"
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 text-[#071312] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5" />
             {exportBusy === 'glb' ? 'Exporting...' : 'Export GLB'}
@@ -2210,48 +2144,37 @@ export default function App() {
 
       {/* Main Studio Body */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-        {/* Left Icon Rail with Settings pinned at bottom */}
+        {/* Left Icon Rail */}
         <nav
           aria-label="Studio tools"
-          className="lg:w-16 shrink-0 bg-[#0b1018] border-b lg:border-b-0 lg:border-r border-white/8 flex lg:flex-col items-center justify-between lg:py-3 px-2 lg:px-0 gap-1 overflow-x-auto lg:overflow-x-visible"
+          className="lg:w-16 shrink-0 bg-[#11141c] border-b lg:border-b-0 lg:border-r border-white/8 flex lg:flex-col items-center justify-start lg:py-3 px-2 lg:px-0 gap-1 overflow-x-auto lg:overflow-x-visible"
         >
-          <div className="flex lg:flex-col items-center gap-1">
-            {RAIL_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeTool === item.id && drawerOpen;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    if (activeTool === item.id && drawerOpen) {
-                      setDrawerOpen(false);
-                    } else {
-                      setActiveTool(item.id);
-                      setDrawerOpen(true);
-                    }
-                  }}
-                  className={`flex flex-col items-center justify-center gap-1 w-14 py-2 rounded-lg text-[10px] font-medium transition-colors shrink-0 ${
-                    active
-                      ? 'bg-teal-500/15 text-cyan-300 border border-cyan-400/35'
-                      : 'text-slate-400 hover:text-white hover:bg-white/5 border border-transparent'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                  <span className="whitespace-nowrap">{item.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            title="AI Models & API Key Settings"
-            className="flex flex-col items-center justify-center gap-1 w-14 py-2 rounded-lg text-[10px] font-medium text-slate-400 hover:text-white hover:bg-white/5 border border-transparent transition-colors shrink-0"
-          >
-            <Settings className="w-4 h-4" />
-            <span className="whitespace-nowrap">Settings</span>
-          </button>
+          {RAIL_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTool === item.id && drawerOpen;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  if (activeTool === item.id && drawerOpen) {
+                    setDrawerOpen(false);
+                  } else {
+                    setActiveTool(item.id);
+                    setDrawerOpen(true);
+                  }
+                }}
+                className={`flex flex-col items-center justify-center gap-1 w-14 py-2 rounded-lg text-[10px] font-medium transition-colors shrink-0 ${
+                  active
+                    ? 'bg-teal-500/15 text-teal-300 border border-teal-500/35'
+                    : 'text-slate-400 hover:text-white hover:bg-white/5 border border-transparent'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span className="whitespace-nowrap">{item.label}</span>
+              </button>
+            );
+          })}
         </nav>
 
         {/* Left Collapsible Tool Drawer */}
@@ -2296,89 +2219,100 @@ export default function App() {
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
               {activeTool === 'model' && (
                 <>
-                  {/* HD Model vs Quick Mesh Top Tabs (Tripo3D / Forma3D Enterprise style) */}
-                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#0b1018] border border-white/8">
-                    <button
-                      type="button"
-                      onClick={() => setEngine('auto')}
-                      className={`py-2 px-2 rounded-lg text-xs font-semibold transition-colors ${
-                        engine !== 'multiview_sdf' && engine !== 'structural'
-                          ? 'bg-[#14232d] text-cyan-200 border border-cyan-400/40 shadow'
-                          : 'text-slate-400 hover:text-white border border-transparent'
-                      }`}
-                    >
-                      HD Model
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEngine('multiview_sdf')}
-                      className={`py-2 px-2 rounded-lg text-xs font-semibold transition-colors ${
-                        engine === 'multiview_sdf' || engine === 'structural'
-                          ? 'bg-[#14232d] text-cyan-200 border border-cyan-400/40 shadow'
-                          : 'text-slate-400 hover:text-white border border-transparent'
-                      }`}
-                    >
-                      Quick Mesh
-                    </button>
-                  </div>
-
-                  {/* Back Side Mode Toggle (Object vs Person) */}
-                  <div className="rounded-xl bg-[#0e1520] border border-white/8 p-3 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-300">Back side</span>
-                      <div className="flex items-center gap-1 bg-[#090e16] p-0.5 rounded-lg border border-white/10">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setBackSideMode('object');
-                            setImgSettings((s) => ({ ...s, mirrorBack: true }));
-                          }}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                            backSideMode === 'object'
-                              ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40'
-                              : 'text-slate-400 hover:text-white border border-transparent'
-                          }`}
-                        >
-                          Object
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setBackSideMode('person');
-                            setImgSettings((s) => ({ ...s, mirrorBack: false }));
-                          }}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                            backSideMode === 'person'
-                              ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40'
-                              : 'text-slate-400 hover:text-white border border-transparent'
-                          }`}
-                        >
-                          Person
-                        </button>
-                      </div>
-                    </div>
-                    <p className="text-[11px] text-slate-400 leading-snug">
-                      The back is generated smooth: back of the head and clothing, not a copy of the face. (Cloud AI builds its own back.)
-                    </p>
-                  </div>
-
-                  {/* Engine & Quality Tier */}
+                  {/* Engine Mode Switcher */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-medium text-slate-400">Free GPU Pipeline</span>
+                      <span className="font-medium text-slate-400">3D Engine</span>
                       {hasCloudProviderReady && (
-                        <span className="text-[10px] text-cyan-300 flex items-center gap-1">
+                        <span className="text-[10px] text-teal-400 flex items-center gap-1">
                           <Cloud className="w-3 h-3" />
-                          TRELLIS / TripoSG
+                          Cloud GPU Ready
                         </span>
                       )}
                     </div>
-                    <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0b1018] border border-white/8">
+                    <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0d0f15] border border-white/8">
                       {(
                         [
-                          { id: 'fast', label: 'Fast', sub: '<20s' },
-                          { id: 'balanced', label: 'Balanced', sub: '1024px' },
-                          { id: 'cinema', label: 'Ultimate', sub: 'H3.5 GPU' },
+                          {
+                            id: 'auto',
+                            label:
+                              capabilities?.cloudProviders.kaggle && capabilities?.cloudProviders.hf
+                                ? 'Kaggle + HF'
+                                : hasCloudProviderReady
+                                  ? 'Auto Cloud'
+                                  : 'Auto 360°',
+                          },
+                          { id: 'multiview_sdf', label: '4-View SDF' },
+                          { id: 'structural', label: 'AI CAD' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setEngine(opt.id)}
+                          className={`py-1.5 px-1.5 rounded-md text-[10px] font-medium transition-colors whitespace-nowrap ${
+                            engine === opt.id
+                              ? 'bg-teal-500/20 text-teal-300 border border-teal-500/35'
+                              : 'text-slate-400 hover:text-white border border-transparent'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    {hasCloudProviderReady && (
+                      <div className="grid grid-cols-2 gap-1 pt-0.5">
+                        {capabilities?.cloudProviders.kaggle && (
+                          <button
+                            type="button"
+                            onClick={() => setEngine('kaggle_cloud')}
+                            className={`py-1 px-1.5 rounded-md text-[10px] font-medium border transition-colors ${
+                              engine === 'kaggle_cloud'
+                                ? 'bg-teal-500/20 text-teal-300 border-teal-500/40'
+                                : 'bg-[#0e1118] text-slate-400 border-white/8 hover:text-white'
+                            }`}
+                          >
+                            Kaggle T4×2
+                          </button>
+                        )}
+                        {capabilities?.cloudProviders.hf && (
+                          <button
+                            type="button"
+                            onClick={() => setEngine('hf_cloud')}
+                            className={`py-1 px-1.5 rounded-md text-[10px] font-medium border transition-colors ${
+                              engine === 'hf_cloud'
+                                ? 'bg-teal-500/20 text-teal-300 border-teal-500/40'
+                                : 'bg-[#0e1118] text-slate-400 border-white/8 hover:text-white'
+                            }`}
+                          >
+                            HF Free GPU
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {!capabilities?.cloudProviders.kaggle && (
+                      <a
+                        href="/api/kaggle-worker/notebook"
+                        download="forma3d_kaggle_gpu_worker.ipynb"
+                        className="mt-1 flex items-center justify-between px-2.5 py-1.5 rounded-md bg-[#0e141b] border border-teal-500/25 text-[10px] text-teal-300 hover:bg-teal-500/10 transition-colors"
+                      >
+                        <span>+ Pair Free Kaggle GPU (30h/wk T4×2)</span>
+                        <span className="font-mono text-[9px] text-teal-400">.ipynb</span>
+                      </a>
+                    )}
+                  </div>
+
+                  {/* Quality & Speed Tier */}
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-medium text-slate-400">
+                      Quality &amp; Turnaround Tier
+                    </span>
+                    <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#0d0f15] border border-white/8">
+                      {(
+                        [
+                          { id: 'fast', label: 'Fast', sub: '<10s' },
+                          { id: 'balanced', label: 'Balanced', sub: '4-View' },
+                          { id: 'cinema', label: 'Cinema', sub: 'High-Res' },
                         ] as const
                       ).map((tier) => (
                         <button
@@ -2387,7 +2321,7 @@ export default function App() {
                           onClick={() => setQualityTier(tier.id)}
                           className={`py-1.5 px-1 rounded-md text-[10px] font-medium transition-colors flex flex-col items-center leading-tight ${
                             qualityTier === tier.id
-                              ? 'bg-[#14232d] text-cyan-200 border border-cyan-400/40'
+                              ? 'bg-[#1c2231] text-teal-300 border border-teal-500/35'
                               : 'text-slate-400 hover:text-white border border-transparent'
                           }`}
                         >
@@ -2738,130 +2672,36 @@ export default function App() {
 
               {activeTool === 'image' && (
                 <div className="space-y-3.5">
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-white">Image tools</span>
-                      <span className="text-[10px] text-slate-400">runs on your device</span>
-                    </div>
-                    <p className="text-[11px] text-slate-400 leading-snug">
-                      Clean up the input before generating. Removing the background and cropping to the subject gives much better 3D models.
-                    </p>
-                  </div>
-
-                  {/* Upload / Replace Image Input */}
-                  <label className="flex items-center justify-center gap-2 py-2 px-3 rounded-xl border border-dashed border-white/15 bg-[#0b1018] hover:border-cyan-400/50 text-xs font-medium text-slate-200 cursor-pointer transition-colors">
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      onChange={(e) => handleFileUpload(e, 'front')}
-                      className="sr-only"
-                    />
-                    <Upload className="w-3.5 h-3.5 text-cyan-300" />
-                    {frontImage ? 'Upload new photo' : 'Upload reference photo'}
-                  </label>
-
-                  {/* Input vs Result Side-by-Side Preview (Forma3D Enterprise Style) */}
-                  <div className="grid grid-cols-2 gap-2">
-                    <div className="relative aspect-square rounded-xl bg-[#0b1018] border border-white/10 overflow-hidden flex items-center justify-center">
-                      {frontImage ? (
-                        <img
-                          src={frontImage}
-                          alt="Input"
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-contain"
-                        />
-                      ) : (
-                        <span className="text-[11px] text-slate-500">No photo</span>
-                      )}
-                      <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-slate-200">
-                        Input
-                      </span>
-                    </div>
-
-                    <div
-                      className="relative aspect-square rounded-xl border border-white/10 overflow-hidden flex items-center justify-center"
-                      style={{
-                        backgroundImage:
-                          'linear-gradient(45deg, #1b2230 25%, transparent 25%), linear-gradient(-45deg, #1b2230 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1b2230 75%), linear-gradient(-45deg, transparent 75%, #1b2230 75%)',
-                        backgroundSize: '14px 14px',
-                        backgroundPosition: '0 0, 0 7px, 7px -7px, -7px 0',
-                        backgroundColor: '#101520',
-                      }}
-                    >
-                      {(imgSettings.bgRemoved ? cutoutPreview : editedFrontImage) ? (
-                        <img
-                          src={(imgSettings.bgRemoved ? cutoutPreview : editedFrontImage) ?? ''}
-                          alt="Result"
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-contain"
-                        />
-                      ) : (
-                        <span className="text-[11px] text-slate-500 text-center px-2">
-                          {isRemovingBg ? 'Removing BG...' : 'Cutout'}
-                        </span>
-                      )}
-                      <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-medium text-cyan-200">
-                        Result
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Crop Padding + Primary Gradient Actions */}
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="text-slate-300 font-medium">Crop padding</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={25}
-                      value={cropPadding}
-                      onChange={(e) => setCropPadding(Math.max(0, Math.min(25, Number(e.target.value) || 0)))}
-                      className="w-20 rounded-lg bg-[#0b1018] border border-white/12 px-2.5 py-1.5 text-xs text-white font-mono text-right outline-none focus:border-cyan-400/50"
-                    />
-                  </div>
-
-                  <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-400">
+                      1. Recognize · 2. Remove BG &amp; Crop
+                    </span>
                     <button
                       type="button"
-                      disabled={!frontImage || isRemovingBg}
-                      onClick={() => void handleOneClickPrepAndUnlock()}
-                      className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-gradient-to-r from-cyan-400 to-indigo-500 hover:from-cyan-300 hover:to-indigo-400 text-[#061018] text-xs font-bold transition-all disabled:opacity-45 shadow-lg"
+                      onClick={() => resetPhotoEdits(true)}
+                      className="text-[11px] text-teal-400 hover:text-teal-300 font-medium"
                     >
-                      {isRemovingBg ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          Removing background...
-                        </>
-                      ) : (
-                        'Remove background & crop'
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!frontImage}
-                      onClick={handleConfirmImagePrep}
-                      className="w-full py-2.5 px-3 rounded-xl bg-[#161e2b] hover:bg-[#1e293b] border border-white/10 text-slate-200 text-xs font-semibold transition-colors disabled:opacity-45"
-                    >
-                      Use result as input
+                      Reset
                     </button>
                   </div>
 
-                  {/* AI Recognition Panel */}
-                  <div className="rounded-xl bg-[#101722] border border-white/10 p-2.5 space-y-2">
+                  {/* Step 1: AI Recognition Panel */}
+                  <div className="rounded-xl bg-[#161a24] border border-white/10 p-2.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-white flex items-center gap-1.5 truncate">
+                      <span className="text-[11px] font-semibold text-white flex items-center gap-1.5">
                         {isAnalyzingImage ? (
                           <>
-                            <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
+                            <Loader2 className="w-3.5 h-3.5 text-teal-400 animate-spin" />
                             AI Recognizing Image...
                           </>
                         ) : recognition ? (
                           <>
-                            <Wand2 className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                            <span className="truncate">{recognition.subjectName}</span>
+                            <Wand2 className="w-3.5 h-3.5 text-teal-400" />
+                            {recognition.subjectName}
                           </>
                         ) : (
                           <>
-                            <Wand2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <Wand2 className="w-3.5 h-3.5 text-slate-400" />
                             Image Recognition
                           </>
                         )}
@@ -2870,7 +2710,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => void analyzeUploadedImage(frontImage)}
-                          className="text-[10px] text-cyan-400 hover:text-cyan-300 font-medium whitespace-nowrap"
+                          className="text-[10px] text-teal-400 hover:text-teal-300 font-medium whitespace-nowrap"
                         >
                           {recognition ? 'Re-scan' : 'Recognize'}
                         </button>
@@ -2893,67 +2733,135 @@ export default function App() {
                           >
                             {recognition.recognitionSource === 'gemini_vision'
                               ? `Gemini AI${recognition.modelUsed ? ` · ${recognition.modelUsed}` : ''}`
-                              : `Local CLIP + Depth${
+                              : `Local CLIP AI${
                                   typeof recognition.confidence === 'number'
                                     ? ` · ${Math.round(recognition.confidence * 100)}%`
                                     : ''
                                 }`}
                           </span>
-                          <span className="text-cyan-300 font-medium">
+                          <span className="text-teal-300 font-medium">
                             {recognition.subjectClass || recognition.category}
                           </span>
                         </div>
+                        {recognition.recognizedElements.length > 0 && (
+                          <div className="text-slate-300">
+                            {recognition.recognizedElements.slice(0, 4).join(' · ')}
+                          </div>
+                        )}
                         <p className="text-slate-400 leading-snug">
                           {recognition.anatomyAndStructure || recognition.foregroundDescription}
                         </p>
+                        {recognition.backViewDescription && (
+                          <p className="text-slate-500 leading-snug">
+                            <span className="text-slate-300 font-medium">Predicted Rear: </span>
+                            {recognition.backViewDescription}
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>
 
-                  {/* Optional 4-View Zero123++ Turnaround Mini-Strip */}
-                  <div className="rounded-xl bg-[#0e1520] border border-white/8 p-2.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-slate-300">360° Viewpoints</span>
-                      <button
-                        type="button"
-                        disabled={!frontImage || isSynthesizingViews || isRemovingBg || isGenerating}
-                        onClick={() => void synthesizeTurnaroundAngles(['back', 'left', 'right'])}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-[10px] font-semibold text-cyan-200 disabled:opacity-40"
-                      >
-                        {isSynthesizingViews ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Eye className="w-3 h-3" />
-                        )}
-                        {isSynthesizingViews ? 'Synthesizing...' : 'Synthesize 4 Views'}
-                      </button>
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(['back', 'left', 'right'] as const).map((angle) => {
-                        const st = turnaround[angle];
-                        const src = st.cutoutUrl || st.rawUrl;
-                        return (
-                          <div
-                            key={angle}
-                            className="relative aspect-square rounded-lg border border-white/10 bg-[#0b1018] overflow-hidden flex items-center justify-center"
-                          >
-                            {src ? (
-                              <img src={src} alt={angle} className="w-full h-full object-contain p-1" />
-                            ) : (
-                              <span className="text-[9px] text-slate-500 uppercase">{angle}</span>
-                            )}
-                            {st.status === 'generating' && (
-                              <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
-                                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
-                              </div>
+                  {/* Step 2: Original + Visual Crop Box vs Clean Transparent Cutout */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <div className="relative aspect-square rounded-lg bg-[#0d1017] border border-white/10 overflow-hidden flex items-center justify-center">
+                        {frontImage ? (
+                          <div className="relative w-full h-full flex items-center justify-center">
+                            <img
+                              src={frontImage}
+                              alt="Original with crop frame"
+                              referrerPolicy="no-referrer"
+                              style={{
+                                transform: `rotate(${imgSettings.rotationDeg}deg) scaleX(${imgSettings.flipH ? -1 : 1})`,
+                                filter: `brightness(${imgSettings.brightness}%) contrast(${imgSettings.contrast}%) saturate(${imgSettings.saturation}%)`,
+                              }}
+                              className="w-full h-full object-contain"
+                            />
+                            {(imgSettings.cropRect.left > 0.01 ||
+                              imgSettings.cropRect.top > 0.01 ||
+                              imgSettings.cropRect.right < 0.99 ||
+                              imgSettings.cropRect.bottom < 0.99) && (
+                              <div
+                                className="absolute border-2 border-teal-400 bg-teal-400/5 pointer-events-none shadow-[0_0_0_999px_rgba(0,0,0,0.55)]"
+                                style={{
+                                  left: `${imgSettings.cropRect.left * 100}%`,
+                                  top: `${imgSettings.cropRect.top * 100}%`,
+                                  width: `${(imgSettings.cropRect.right - imgSettings.cropRect.left) * 100}%`,
+                                  height: `${(imgSettings.cropRect.bottom - imgSettings.cropRect.top) * 100}%`,
+                                }}
+                              />
                             )}
                           </div>
-                        );
-                      })}
+                        ) : (
+                          <span className="text-[11px] text-slate-500">No photo</span>
+                        )}
+                      </div>
+                      <span className="block text-[10px] text-slate-500 text-center">Crop Frame</span>
                     </div>
-                    {synthNotice && (
-                      <p className="text-[10px] text-indigo-200/90 leading-snug">{synthNotice}</p>
-                    )}
+
+                    <div className="space-y-1">
+                      <div
+                        className="aspect-square rounded-lg border border-white/10 overflow-hidden flex items-center justify-center"
+                        style={{
+                          backgroundImage:
+                            'linear-gradient(45deg, #1b202c 25%, transparent 25%), linear-gradient(-45deg, #1b202c 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1b202c 75%), linear-gradient(-45deg, transparent 75%, #1b202c 75%)',
+                          backgroundSize: '14px 14px',
+                          backgroundPosition: '0 0, 0 7px, 7px -7px, -7px 0',
+                          backgroundColor: '#12151e',
+                        }}
+                      >
+                        {(imgSettings.bgRemoved ? cutoutPreview : editedFrontImage) ? (
+                          <img
+                            src={(imgSettings.bgRemoved ? cutoutPreview : editedFrontImage) ?? ''}
+                            alt="Cropped cutout preview"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-contain"
+                          />
+                        ) : (
+                          <span className="text-[11px] text-slate-500 text-center px-2">
+                            Preparing cutout...
+                          </span>
+                        )}
+                      </div>
+                      <span className="block text-[10px] text-slate-500 text-center">
+                        {imgSettings.bgRemoved ? 'Clean Cutout (3D Input)' : 'Cropped (BG Kept)'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Primary Background Removal & Auto-Crop Action Buttons */}
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!frontImage || isRemovingBg}
+                      onClick={() => void handleNeuralRemoveBackground()}
+                      className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-40 ${
+                        imgSettings.bgRemoved
+                          ? 'bg-teal-500/20 border-teal-500/45 text-teal-200'
+                          : 'bg-[#181d2a] hover:bg-[#22293a] border-white/15 text-white'
+                      }`}
+                    >
+                      {isRemovingBg ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Eraser className="w-3.5 h-3.5" />
+                      )}
+                      {isRemovingBg
+                        ? 'Segmenting...'
+                        : imgSettings.bgRemoved
+                          ? 'BG Removed ✓'
+                          : 'Remove Background'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!frontImage || isRemovingBg}
+                      onClick={() => void handleApplyAutoCrop()}
+                      className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg bg-[#181d2a] hover:bg-[#22293a] border border-white/15 text-[11px] font-semibold text-white transition-colors disabled:opacity-40 whitespace-nowrap"
+                    >
+                      <Crop className="w-3.5 h-3.5" />
+                      Auto-Crop Subject
+                    </button>
                   </div>
 
                   {/* Rotate & Flip */}
@@ -3702,51 +3610,41 @@ export default function App() {
                 </div>
               )}
 
-              {(isGenerating || imgSettings.bgRemoved || genProgress === 100) && (
+              {(isGenerating || genProgress === 100) && (
                 <div className="space-y-1.5">
-                  <div className="h-1.5 rounded-full bg-[#1a2232] overflow-hidden">
+                  <div className="h-1.5 rounded-full bg-[#1e2330] overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-cyan-400 to-indigo-500 transition-all duration-200"
-                      style={{ width: `${isGenerating ? Math.max(4, genProgress) : 100}%` }}
+                      className="h-full bg-teal-400 transition-all duration-200"
+                      style={{ width: `${genProgress}%` }}
                     />
                   </div>
                   <div className="flex justify-between text-[11px] text-slate-400 font-mono tabular-nums">
-                    <span className="truncate">
-                      {isGenerating
-                        ? genStage || 'Connecting to Free GPU...'
-                        : imgSettings.bgRemoved
-                          ? 'Background removed'
-                          : genStage || 'Ready'}
+                    <span className="truncate">{genStage}</span>
+                    <span>
+                      {genProgress}% · {elapsedSec.toFixed(1)}s
                     </span>
-                    <span>{isGenerating ? `${genProgress}%` : '100%'}</span>
                   </div>
                 </div>
               )}
 
-              {isGenerating ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    genCancelRef.current = true;
-                    setIsGenerating(false);
-                    setGenStage('Cancelled');
-                  }}
-                  className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-rose-950/70 hover:bg-rose-900/70 border border-rose-500/40 text-rose-200 font-semibold text-sm transition-colors"
-                >
-                  <X className="w-4 h-4" />
-                  Cancel generation
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={isRemovingBg || isSynthesizingViews}
-                  onClick={() => runGeneration()}
-                  className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-gradient-to-r from-cyan-400 to-indigo-500 hover:from-cyan-300 hover:to-indigo-400 text-[#061018] font-bold text-sm transition-all disabled:opacity-45 disabled:cursor-not-allowed shadow-lg"
-                >
-                  <Sparkles className="w-4 h-4" />
-                  Generate <span className="font-normal opacity-80">~1–3 min</span>
-                </button>
-              )}
+              <button
+                type="button"
+                disabled={isGenerating || isRemovingBg || isSynthesizingViews}
+                onClick={() => runGeneration()}
+                className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-teal-500 hover:bg-teal-400 text-[#071312] font-semibold text-sm transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {isGenerating ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Reconstructing 360° 3D...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    Generate 3D Model
+                  </>
+                )}
+              </button>
             </div>
           </aside>
         )}
@@ -3765,23 +3663,296 @@ export default function App() {
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
             )}
-            {modelGroup && !isGenerating && (
-              <div className="px-3 py-1.5 rounded-lg bg-[#0d141f]/90 border border-white/8 min-w-0">
-                <h1 className="text-sm font-semibold text-white leading-tight truncate">
-                  {activeBlueprint.title}
-                </h1>
-                <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums truncate">
-                  {`${activeBlueprint.category
-                    .replace(/_/g, ' ')
-                    .replace(/\b\w/g, (c) => c.toUpperCase())} · ${meshStats.partsCount} parts · ${meshStats.triangles.toLocaleString()} tris${
-                    activeBlueprint.generationMs
-                      ? ` · ${(activeBlueprint.generationMs / 1000).toFixed(1)}s`
-                      : ''
-                  }`}
-                </div>
+            <div className="px-3 py-1.5 rounded-lg bg-[#151821]/90 border border-white/8 min-w-0">
+              <h1 className="text-sm font-semibold text-white leading-tight truncate">
+                {hasCustomPhoto && !customModelGenerated
+                  ? recognition?.subjectName || 'Uploaded Image · Cutout & Crop Stage'
+                  : activeBlueprint.title}
+              </h1>
+              <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums truncate">
+                {hasCustomPhoto && !customModelGenerated
+                  ? `${imgSettings.bgRemoved ? 'BG Removed' : 'Original BG'} · Click Generate 3D Model when ready`
+                  : `${activeBlueprint.category
+                      .replace(/_/g, ' ')
+                      .replace(/\b\w/g, (c) => c.toUpperCase())} · ${meshStats.partsCount} parts · ${meshStats.triangles.toLocaleString()} tris${
+                      activeBlueprint.generationMs
+                        ? ` · ${(activeBlueprint.generationMs / 1000).toFixed(1)}s`
+                        : ''
+                    }`}
               </div>
-            )}
+            </div>
           </div>
+
+          {/* Step-by-step 2D Prep + 4-View Turnaround Studio Overlay before user clicks Generate 3D Model */}
+          {hasCustomPhoto && !customModelGenerated && !isGenerating && genMode !== 'text' && frontImage && (
+            <div className="absolute inset-0 z-30 bg-[#141720] flex flex-col items-center justify-center p-5 pt-16 pb-10 overflow-y-auto select-none">
+              <div className="w-full max-w-[680px] flex flex-col items-center gap-3.5">
+                {/* Main Active Angle Preview */}
+                <div
+                  className="relative w-full max-w-[420px] max-h-[42vh] aspect-square rounded-2xl border border-white/12 overflow-hidden flex items-center justify-center shadow-2xl"
+                  style={{
+                    backgroundImage:
+                      'linear-gradient(45deg, #1b202c 25%, transparent 25%), linear-gradient(-45deg, #1b202c 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1b202c 75%), linear-gradient(-45deg, transparent 75%, #1b202c 75%)',
+                    backgroundSize: '20px 20px',
+                    backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0',
+                    backgroundColor: '#10131b',
+                  }}
+                >
+                  {(() => {
+                    const frontSrc =
+                      (imgSettings.bgRemoved && cutoutPreview
+                        ? cutoutPreview
+                        : editedFrontImage ?? frontImage) ?? '';
+                    const activeSrc =
+                      activePreviewAngle === 'front'
+                        ? frontSrc
+                        : turnaround[activePreviewAngle].cutoutUrl ||
+                          turnaround[activePreviewAngle].rawUrl ||
+                          frontSrc;
+                    const activeBusy =
+                      (activePreviewAngle === 'front' && isRemovingBg) ||
+                      turnaround[activePreviewAngle].status === 'generating';
+
+                    return (
+                      <>
+                        <img
+                          src={activeSrc}
+                          alt={`${activePreviewAngle} turnaround preview`}
+                          referrerPolicy="no-referrer"
+                          className="max-w-full max-h-full object-contain p-3"
+                        />
+                        <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 text-[10px] font-medium text-slate-200 uppercase tracking-wider">
+                          {activePreviewAngle === 'front'
+                            ? 'Front · 0°'
+                            : activePreviewAngle === 'back'
+                              ? 'Back · 180°'
+                              : activePreviewAngle === 'left'
+                                ? 'Left · 90°'
+                                : 'Right · -90°'}
+                        </span>
+                        {activeBusy && (
+                          <div className="absolute inset-0 bg-black/65 flex flex-col items-center justify-center gap-2 text-xs text-teal-200 font-medium">
+                            <Loader2 className="w-6 h-6 animate-spin text-teal-400" />
+                            {activePreviewAngle === 'front'
+                              ? 'Running RMBG-1.4 neural segmentation...'
+                              : `Synthesizing ${activePreviewAngle} turnaround view...`}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+
+                {/* Unboxed Deep Semantic Summary */}
+                {recognition && (
+                  <p className="text-[11px] text-slate-400 text-center max-w-xl leading-relaxed">
+                    <span className="text-slate-200 font-medium">
+                      {recognition.subjectClass || recognition.category}
+                    </span>
+                    {recognition.materialPalette && recognition.materialPalette.length > 0
+                      ? ` · ${recognition.materialPalette.slice(0, 3).join(', ')}`
+                      : ''}
+                    {recognition.backViewDescription
+                      ? ` · Rear AI plan: ${recognition.backViewDescription}`
+                      : ''}
+                  </p>
+                )}
+
+                {/* 4-View Turnaround Preview Strip */}
+                <div className="w-full grid grid-cols-4 gap-2.5">
+                  {(
+                    [
+                      { id: 'front' as const, label: 'Front · 0°' },
+                      { id: 'back' as const, label: 'Back · 180°' },
+                      { id: 'left' as const, label: 'Left · 90°' },
+                      { id: 'right' as const, label: 'Right · -90°' },
+                    ]
+                  ).map((slot) => {
+                    const isFront = slot.id === 'front';
+                    const state = turnaround[slot.id];
+                    const thumbSrc = isFront
+                      ? (imgSettings.bgRemoved && cutoutPreview
+                          ? cutoutPreview
+                          : editedFrontImage ?? frontImage) ?? null
+                      : state.cutoutUrl || state.rawUrl;
+                    const isSelected = activePreviewAngle === slot.id;
+                    const isBusy = isFront ? isRemovingBg : state.status === 'generating';
+
+                    return (
+                      <div
+                        key={slot.id}
+                        className={`rounded-xl border transition-colors overflow-hidden bg-[#10131b] ${
+                          isSelected
+                            ? 'border-teal-400/70'
+                            : 'border-white/10 hover:border-white/25'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setActivePreviewAngle(slot.id)}
+                          className="relative w-full aspect-square flex items-center justify-center overflow-hidden"
+                          style={{
+                            backgroundImage:
+                              'linear-gradient(45deg, #1b202c 25%, transparent 25%), linear-gradient(-45deg, #1b202c 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #1b202c 75%), linear-gradient(-45deg, transparent 75%, #1b202c 75%)',
+                            backgroundSize: '12px 12px',
+                            backgroundPosition: '0 0, 0 6px, 6px -6px, -6px 0',
+                          }}
+                        >
+                          {thumbSrc ? (
+                            <>
+                              <img
+                                src={thumbSrc}
+                                alt={slot.label}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-contain p-1.5"
+                              />
+                              {!isFront && state.status === 'ready' && (
+                                <span
+                                  className={`absolute top-1 left-1 px-1.5 py-0.5 rounded text-[8px] font-semibold uppercase tracking-wide ${
+                                    state.source === 'ai_synthesized'
+                                      ? 'bg-teal-500/80 text-[#071312]'
+                                      : state.source === 'local_estimated'
+                                        ? 'bg-indigo-500/80 text-white'
+                                        : 'bg-black/75 text-slate-200'
+                                  }`}
+                                >
+                                  {state.source === 'ai_synthesized'
+                                    ? state.modelUsed?.includes('Zero123')
+                                      ? 'Zero123++'
+                                      : 'Gemini AI'
+                                    : state.source === 'local_estimated'
+                                      ? 'Local Depth'
+                                      : 'Upload'}
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-[10px] text-slate-500 px-2 text-center">
+                              {state.status === 'error'
+                                ? 'Retry needed'
+                                : 'Auto on Generate'}
+                            </span>
+                          )}
+                          {isBusy && (
+                            <div className="absolute inset-0 bg-black/65 flex items-center justify-center">
+                              <Loader2 className="w-4 h-4 animate-spin text-teal-400" />
+                            </div>
+                          )}
+                        </button>
+
+                        <div className="px-2 py-1.5 bg-[#161a24] border-t border-white/8 flex items-center justify-between gap-1">
+                          <span className="text-[10px] font-medium text-slate-300 truncate">
+                            {slot.label}
+                          </span>
+                          {!isFront && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={isSynthesizingViews || isRemovingBg || isGenerating}
+                                onClick={() => void synthesizeTurnaroundAngles([slot.id])}
+                                title={`Synthesize / Regenerate ${slot.label}`}
+                                className="p-1 rounded hover:bg-white/10 text-teal-300 disabled:opacity-40"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                              </button>
+                              <label
+                                title={`Upload custom ${slot.label} image`}
+                                className="p-1 rounded hover:bg-white/10 text-slate-300 cursor-pointer"
+                              >
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  onChange={(e) => void handleAngleOverrideUpload(e, slot.id)}
+                                  className="sr-only"
+                                />
+                                <Upload className="w-3 h-3" />
+                              </label>
+                            </div>
+                          )}
+                        </div>
+                        {!isFront && state.error && (
+                          <div className="px-2 pb-1 text-[9px] text-rose-300 truncate" title={state.error}>
+                            {state.error}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Primary Step Controls */}
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isRemovingBg || isGenerating}
+                    onClick={() => void handleNeuralRemoveBackground()}
+                    className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors disabled:opacity-45 ${
+                      imgSettings.bgRemoved
+                        ? 'bg-teal-500/20 border-teal-500/50 text-teal-200'
+                        : 'bg-[#1c212e] hover:bg-[#252c3d] border-white/15 text-white'
+                    }`}
+                  >
+                    <Eraser className="w-3.5 h-3.5" />
+                    {imgSettings.bgRemoved ? 'BG Removed ✓' : 'Remove Background'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isRemovingBg || isGenerating}
+                    onClick={() => void handleApplyAutoCrop()}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1c212e] hover:bg-[#252c3d] border border-white/15 text-xs font-semibold text-white transition-colors disabled:opacity-45"
+                  >
+                    <Crop className="w-3.5 h-3.5" />
+                    Crop Subject
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isSynthesizingViews || isRemovingBg || isGenerating}
+                    onClick={() => void synthesizeTurnaroundAngles(['back', 'left', 'right'])}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1c212e] hover:bg-[#252c3d] border border-teal-500/35 text-xs font-semibold text-teal-200 transition-colors disabled:opacity-45"
+                  >
+                    {isSynthesizingViews ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                    {isSynthesizingViews ? 'Synthesizing Views...' : 'Synthesize 4 Views'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isGenerating || isRemovingBg || isSynthesizingViews}
+                    onClick={() => runGeneration()}
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-400 text-[#071312] text-xs font-semibold transition-colors disabled:opacity-45"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Generate 3D Model
+                  </button>
+                </div>
+
+                {synthNotice && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 px-3 py-2 rounded-lg bg-indigo-500/12 border border-indigo-400/30 text-[11px] text-indigo-200 max-w-xl text-center">
+                    <span>{synthNotice}</span>
+                    {!apiReady && (
+                      <button
+                        type="button"
+                        onClick={() => setSettingsOpen(true)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-teal-200 font-semibold text-[10px]"
+                      >
+                        <KeyRound className="w-3 h-3" />
+                        Add Gemini Key
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <p className="text-[11px] text-slate-400 text-center max-w-lg">
+                  Remove BG &amp; Crop cleanly, preview or synthesize Back/Left/Right views (or click Generate 3D Model to run the full 360° reconstruction automatically).
+                </p>
+              </div>
+            </div>
+          )}
 
           {printCheckNote && (
             <div className="absolute top-16 left-3 z-20 flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#151821]/95 border border-teal-500/40 text-[11px] text-teal-200 shadow-xl">
@@ -3840,7 +4011,7 @@ export default function App() {
             onCheckPrintability={handleCheckPrintability}
             onOpenExport={() => setExportModalOpen(true)}
             isGenerating={isGenerating}
-            elapsedSec={elapsedSec}
+            elapsedSec={Math.floor(elapsedSec)}
             genProgress={genProgress}
             genStage={genStage}
             detectedSubjectNames={(recognition?.detectedSubjects ?? []).map((s) => s.name)}
@@ -3877,36 +4048,34 @@ export default function App() {
           />
         </main>
 
-        {/* Collapsible Right Inspector (hidden by default for full-width Tripo3D / Forma3D viewport) */}
-        {inspectorOpen && (
-          <RightInspector
-            parts={partStates}
-            selectedPartId={selectedPartId}
-            soloPartId={soloPartId}
-            stats={meshStats}
-            targetHeightMm={targetHeightMm}
-            exportBusy={exportBusy}
-            modelTransform={modelTransform}
-            transformMode={transformMode}
-            assets={sessionAssets}
-            activeAssetId={activeBlueprint.id}
-            onSelectPart={setSelectedPartId}
-            onTogglePartVisibility={handleToggleVisibility}
-            onToggleSoloPart={handleToggleSolo}
-            onUpdatePartMaterial={handleUpdatePartMaterial}
-            onResetParts={() => {
-              setPartOverrides({});
-              setSoloPartId(null);
-              setSelectedPartId(null);
-            }}
-            onChangeTransformMode={setTransformMode}
-            onTransformChange={setModelTransform}
-            onResetTransform={() => setModelTransform(DEFAULT_MODEL_TRANSFORM)}
-            onSelectAsset={handleSelectAsset}
-            onOpenExport={() => setExportModalOpen(true)}
-            onExport={handleExport}
-          />
-        )}
+        {/* Right Inspector */}
+        <RightInspector
+          parts={partStates}
+          selectedPartId={selectedPartId}
+          soloPartId={soloPartId}
+          stats={meshStats}
+          targetHeightMm={targetHeightMm}
+          exportBusy={exportBusy}
+          modelTransform={modelTransform}
+          transformMode={transformMode}
+          assets={sessionAssets}
+          activeAssetId={activeBlueprint.id}
+          onSelectPart={setSelectedPartId}
+          onTogglePartVisibility={handleToggleVisibility}
+          onToggleSoloPart={handleToggleSolo}
+          onUpdatePartMaterial={handleUpdatePartMaterial}
+          onResetParts={() => {
+            setPartOverrides({});
+            setSoloPartId(null);
+            setSelectedPartId(null);
+          }}
+          onChangeTransformMode={setTransformMode}
+          onTransformChange={setModelTransform}
+          onResetTransform={() => setModelTransform(DEFAULT_MODEL_TRANSFORM)}
+          onSelectAsset={handleSelectAsset}
+          onOpenExport={() => setExportModalOpen(true)}
+          onExport={handleExport}
+        />
       </div>
 
       <SamplesDrawer
