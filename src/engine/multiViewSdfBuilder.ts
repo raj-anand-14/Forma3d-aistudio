@@ -1423,37 +1423,37 @@ export async function buildMultiViewSdfGroup(
         0.15,
       );
 
-      // Smooth cylindrical cross-sectional thickness per limb/head/torso
+      // Smooth anatomical cross-sectional thickness per limb/head/torso
       const normR = clamp(rIn / Math.max(0.014, rPeak), 0, 1);
       const crossSection = Math.sqrt(normR * (2 - normR));
-      const baseHalfThick = Math.min(0.13, rPeak * 0.96) * crossSection * clamp(depthScale, 0.85, 1.25);
+      const baseHalfThick = Math.min(0.115, rPeak * 0.88) * crossSection * clamp(depthScale, 0.85, 1.18);
 
       const fLayer = frontDepth ? sampleBilinear(frontDepth.layer, sdf2dRes, uImg, vImg, 0) : 0;
       const fDetail = frontDepth ? sampleBilinear(frontDepth.detail, sdf2dRes, uImg, vImg, 0) : 0;
       const bLayer = backDepth ? sampleBilinear(backDepth.layer, sdf2dRes, uImg, vImg, 0) : 0;
       const bDetail = backDepth ? sampleBilinear(backDepth.detail, sdf2dRes, uImg, vImg, 0) : 0;
 
-      // Strong, calibrated Z-separation driven by Front Depth-Anything-V2 inside the Side Envelope!
-      // Foreground fists/front figure project into +Z; rear figure sits cleanly back in -Z!
-      const zSepAmplitude = sideEnv ? Math.min(0.28, envSpan * 0.44) : 0.22 * depthScale;
-      const zCenter = envMid + fLayer * zSepAmplitude - bLayer * (zSepAmplitude * 0.18);
+      // Physically natural Z-separation driven by Front Depth-Anything-V2 (separates foreground fists/figure
+      // cleanly from midground/rear figure WITHOUT shearing heads/faces into protruding snouts!)
+      const zSepAmplitude = sideEnv ? Math.min(0.11, envSpan * 0.22) : 0.1 * depthScale;
+      const zCenter = envMid * 0.35 + fLayer * zSepAmplitude - bLayer * (zSepAmplitude * 0.14);
 
-      const frontSculpt = clamp(fDetail * 0.055, -0.024, 0.042) * crossSection;
-      const backSculpt = clamp(bDetail * 0.048, -0.022, 0.036) * crossSection;
+      const frontSculpt = clamp(fDetail * 0.068, -0.028, 0.05) * crossSection;
+      const backSculpt = clamp(bDetail * 0.054, -0.024, 0.042) * crossSection;
 
       let zF = zCenter + baseHalfThick + frontSculpt;
       let zB = zCenter - (baseHalfThick * 0.94 + backSculpt);
 
-      // Respect the calibrated physical front/back bounds from the Left/Right side profiles
+      // Softly bound extreme spikes without chopping off heads or arms from non-orthographic AI side crops
       if (sideEnv && sideEnv.hasRow[rowS]) {
-        const softMax = envMaxZ + 0.035;
-        const softMin = envMinZ - 0.035;
+        const softMax = envMaxZ + 0.075;
+        const softMin = envMinZ - 0.075;
         zF = Math.min(zF, softMax);
         zB = Math.max(zB, softMin);
       }
 
       zFrontGrid[p2] = zF;
-      zBackGrid[p2] = Math.min(zF - 0.012, zB);
+      zBackGrid[p2] = Math.min(zF - 0.014, zB);
     }
   }
 
@@ -1464,15 +1464,7 @@ export async function buildMultiViewSdfGroup(
 
     for (let yi = 0; yi < ny; yi++) {
       const isBoundY = yi === 0 || yi === ny - 1;
-      const y = -halfY + (yi / (ny - 1)) * (2 * halfY);
-      const vImg = 0.5 - y;
       const rowOff = sliceOff + yi * nx;
-
-      // Evaluate side-profile hull once per (zi, yi) — O(ny * nz) instead of O(nx * ny * nz)!
-      const dSideRaw = sideEnv ? sideEnv.sampleSideSdf(z, vImg) : -0.5;
-      // Gentle tolerance (0.045) prevents crop-mismatch clipping while still carving empty air
-      // above/below raised arms and around head/neck from the Left & Right silhouettes!
-      const dSideCarve = dSideRaw - 0.045;
 
       for (let xi = 0; xi < nx; xi++) {
         if (isBoundZ || isBoundY || xi === 0 || xi === nx - 1) {
@@ -1488,12 +1480,9 @@ export async function buildMultiViewSdfGroup(
         const zF = zFrontGrid[p2];
         const zB = zBackGrid[p2];
         const dZ = Math.max(z - zF, zB - z);
-        let d = sMax(dXY, dZ, 0.008);
-        if (sideEnv && dSideCarve > -0.02) {
-          // Carve only outside the side silhouette hull where voxel isn't deep core
-          d = sMax(d, dSideCarve * 0.72, 0.016);
-        }
-        vol[rowOff + xi] = d;
+        // Lock cleanly to the exact Front silhouette + Depth-Anything-V2 front/back sculpted shell
+        // (avoids chopping faces/heads when AI multi-view side profiles have perspective/crop drift!)
+        vol[rowOff + xi] = sMax(dXY, dZ, 0.008);
       }
     }
   }

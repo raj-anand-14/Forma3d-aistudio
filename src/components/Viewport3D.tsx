@@ -640,14 +640,27 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         let needsFollowUp = false;
 
         if (targetCamPosRef.current && targetLookAtRef.current) {
-          camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPosRef.current.x, 8, delta);
-          camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPosRef.current.y, 8, delta);
-          camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamPosRef.current.z, 8, delta);
-          controls.target.x = THREE.MathUtils.damp(controls.target.x, targetLookAtRef.current.x, 8, delta);
-          controls.target.y = THREE.MathUtils.damp(controls.target.y, targetLookAtRef.current.y, 8, delta);
-          controls.target.z = THREE.MathUtils.damp(controls.target.z, targetLookAtRef.current.z, 8, delta);
+          controls.target.x = THREE.MathUtils.damp(controls.target.x, targetLookAtRef.current.x, 10, delta);
+          controls.target.y = THREE.MathUtils.damp(controls.target.y, targetLookAtRef.current.y, 10, delta);
+          controls.target.z = THREE.MathUtils.damp(controls.target.z, targetLookAtRef.current.z, 10, delta);
 
-          if (camera.position.distanceTo(targetCamPosRef.current) < 0.015) {
+          // Orbit spherically around controls.target so switching Front <-> Back NEVER flies through the model!
+          const curOff = camera.position.clone().sub(controls.target);
+          const tgtOff = targetCamPosRef.current.clone().sub(targetLookAtRef.current);
+          const curSph = new THREE.Spherical().setFromVector3(curOff);
+          const tgtSph = new THREE.Spherical().setFromVector3(tgtOff);
+
+          let dTheta = tgtSph.theta - curSph.theta;
+          while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+          while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+
+          curSph.radius = THREE.MathUtils.damp(curSph.radius, tgtSph.radius, 10, delta);
+          curSph.phi = THREE.MathUtils.damp(curSph.phi, tgtSph.phi, 10, delta);
+          curSph.theta = curSph.theta + dTheta * (1 - Math.exp(-10 * delta));
+
+          camera.position.setFromSpherical(curSph).add(controls.target);
+
+          if (camera.position.distanceTo(targetCamPosRef.current) < 0.025) {
             camera.position.copy(targetCamPosRef.current);
             controls.target.copy(targetLookAtRef.current);
             targetCamPosRef.current = null;
