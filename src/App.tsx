@@ -46,6 +46,13 @@ import {
 } from './engine/photoSculptBuilder';
 import { buildMultiViewSdfGroup } from './engine/multiViewSdfBuilder';
 import { loadGlbToStudioGroup, loadSceneSubjectsToStudioGroup } from './engine/glbLoader';
+import {
+  getBrowserHfToken,
+  runBrowserClipRecognition,
+  runBrowserFreeHf3D,
+  runBrowserRmbg,
+  synthesizeBrowserTurnaroundCutouts,
+} from './engine/browserAiEngine';
 import { computeMeshStats } from './engine/printAndExport';
 import { drawSmartUvMap } from './engine/proceduralTextures';
 import { Viewport3D } from './components/Viewport3D';
@@ -142,29 +149,6 @@ async function safeJsonResponse<T = any>(res: Response): Promise<T | null> {
   } catch {
     return null;
   }
-}
-
-async function mirrorDataUrlInBrowser(dataUrl: string): Promise<string> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      const c = document.createElement('canvas');
-      c.width = img.width;
-      c.height = img.height;
-      const ctx = c.getContext('2d');
-      if (!ctx) {
-        resolve(dataUrl);
-        return;
-      }
-      ctx.translate(c.width, 0);
-      ctx.scale(-1, 1);
-      ctx.drawImage(img, 0, 0);
-      resolve(c.toDataURL('image/png'));
-    };
-    img.onerror = () => resolve(dataUrl);
-    img.src = dataUrl;
-  });
 }
 
 const RAIL_ITEMS: Array<{ id: StudioToolTab; label: string; icon: typeof Box }> = [
@@ -306,9 +290,26 @@ export default function App() {
         return;
       }
     } catch {
-      // Static hosting mode (e.g. GitHub Pages)
+      // Static GitHub Pages mode: run RMBG-1.4 + CLIP in browser & direct free HF GPU Spaces!
     }
-    setCapabilities(null);
+    setCapabilities({
+      geminiReady: false,
+      imageSynthModels: { fast: 'browser-depth-turnaround', cinema: 'browser-depth-turnaround' },
+      localAiModels: {
+        backgroundRemoval: 'briaai/RMBG-1.4 (Browser)',
+        depthEstimation: '4-View Volumetric SDF (Browser)',
+        visionClassifier: 'Xenova/clip-vit-base-patch32 (Browser)',
+        localTurnaround: true,
+      },
+      cloudProviders: {
+        tripo: false,
+        fal: false,
+        kaggle: false,
+        hf: true,
+        hfTokenConfigured: Boolean(getBrowserHfToken()),
+      },
+      hfZeroGpuCooldownSec: 0,
+    });
     setApiReady(false);
   }, []);
 
@@ -648,25 +649,17 @@ export default function App() {
       });
       const data = await safeJsonResponse<{ recognition?: ImageRecognitionResult; error?: string }>(res);
       if (!data) {
-        // Static browser-only fallback (e.g. GitHub Pages)
-        const browserRec: ImageRecognitionResult = {
-          subjectName: 'Uploaded 3D Subject',
-          category: 'object',
-          subjectClass: 'Browser Studio Cutout',
-          recognitionSource: 'local_clip',
-          modelUsed: 'browser-client',
-          recognizedElements: ['Client-Side Cutout', 'WebGL 3D SDF'],
-          foregroundDescription:
-            'Running in static browser mode (GitHub Pages). Run Forma3D locally for CLIP neural recognition & free TRELLIS/TripoSG GPU 3D diffusion.',
-          hasBusyBackground: false,
-          subjectBbox: [40, 40, 960, 960],
-          foregroundPolygons: [],
-          depthLayers: [],
-          bgHintColors: ['#ffffff'],
-          fgHintColors: ['#444444'],
-        };
+        // Static GitHub Pages mode: run real Xenova/clip-vit-base-patch32 neural recognition directly in browser!
+        const browserRec = await runBrowserClipRecognition(payloadUrl);
         setRecognition(browserRec);
-        setImgSettings((s) => ({ ...s, aiRecognition: browserRec }));
+        setSubjectType(browserRec.category);
+        if (browserRec.category === 'group') {
+          setGenMode('group');
+        } else {
+          setGenMode((prev) => (prev === 'text' ? 'single' : prev));
+        }
+        setPrompt(browserRec.subjectName);
+        setImgSettings((s) => ({ ...s, maskMode: 'ai_foreground', aiRecognition: browserRec }));
         return;
       }
       if (!res.ok || !data.recognition) {
@@ -706,8 +699,10 @@ export default function App() {
         });
         const data = await safeJsonResponse<{ cutoutDataUrl?: string; autoCropRect?: CropRect; error?: string }>(res);
         if (!data) {
-          // Static browser mode: silently fall back to built-in canvas Color Flood cutout
-          return null;
+          // Static GitHub Pages mode: run REAL neural briaai/RMBG-1.4 directly inside the browser!
+          const browserCut = await runBrowserRmbg(payloadUrl);
+          setNeuralAutoCropRect(browserCut.autoCropRect);
+          return { cutoutDataUrl: browserCut.cutoutDataUrl, autoCropRect: browserCut.autoCropRect };
         }
         if (!res.ok || !data.cutoutDataUrl) {
           throw new Error(String(data.error || `Background removal failed (${res.status})`));
@@ -975,16 +970,20 @@ export default function App() {
         }>(res);
 
         if (!data && frontForSynth) {
-          // Static GitHub Pages browser fallback
-          const mirrored = await mirrorDataUrlInBrowser(frontForSynth);
+          // Static GitHub Pages mode: synthesize clean transparent Back/Left/Right profiles from RMBG-1.4 cutout
+          const browserViews = await synthesizeBrowserTurnaroundCutouts(
+            frontForSynth,
+            angles,
+            recognition?.estimatedDepthRatio ?? 0.54,
+          );
           const resolved: Partial<Record<'back' | 'left' | 'right', string>> = {};
           setSynthNotice(
-            'Static GitHub Pages mode: using browser turnaround preview. Run locally (npm run dev) for full Depth-Anything-V2 & free TRELLIS/TripoSG GPU 3D.',
+            'Browser RMBG-1.4 cutout turnaround ready — click Generate 3D Model to sculpt a full 360° PBR .GLB on free Hugging Face GPU (TRELLIS / TripoSG / Hunyuan3D-2.1).',
           );
           setTurnaround((prev) => {
             const next = { ...prev };
             for (const a of angles) {
-              const imgUrl = a === 'back' ? mirrored : frontForSynth;
+              const imgUrl = browserViews[a] || frontForSynth;
               resolved[a] = imgUrl;
               next[a] = {
                 rawUrl: imgUrl,
@@ -992,7 +991,7 @@ export default function App() {
                 depthUrl: null,
                 status: 'ready',
                 source: 'local_estimated',
-                modelUsed: 'browser-preview',
+                modelUsed: 'browser-rmbg-turnaround',
                 error: null,
               };
             }
@@ -1249,11 +1248,13 @@ export default function App() {
         // If we rely solely on Free HF ZeroGPU (no Kaggle/Tripo/Fal) and its shared quota is cooling down, abort cleanly in 0.1s!
         try {
           const capRes = await fetch('/api/capabilities');
-          if (capRes.ok) {
-            const capJson = (await capRes.json()) as {
-              cloudProviders?: { tripo?: boolean; fal?: boolean; kaggle?: boolean; hf?: boolean };
-              hfZeroGpuCooldownSec?: number;
-            };
+          const capJson = capRes.ok
+            ? await safeJsonResponse<{
+                cloudProviders?: { tripo?: boolean; fal?: boolean; kaggle?: boolean; hf?: boolean };
+                hfZeroGpuCooldownSec?: number;
+              }>(capRes)
+            : null;
+          if (capJson) {
             const hasDedicated3D = Boolean(
               capJson.cloudProviders?.tripo ||
                 capJson.cloudProviders?.fal ||
@@ -1337,7 +1338,20 @@ export default function App() {
               seed,
             }),
           });
-          const startJson = await startRes.json();
+          const startJson = await safeJsonResponse<Record<string, any>>(startRes);
+          if (!startJson) {
+            // Static GitHub Pages mode: call CORS-enabled free Hugging Face GPU Spaces (TRELLIS -> TripoSG -> Hunyuan3D-2.1) directly!
+            const directRes = await runBrowserFreeHf3D({
+              frontDataUrl: payload.frontDataUrl,
+              qualityTier,
+              seed,
+              onProgress: (pct, stage) => {
+                setGenProgress(Math.min(96, Math.round(progressBase + (pct / 100) * progressSpan)));
+                setGenStage(`${stagePrefix}${stage}`);
+              },
+            });
+            return { glbProxyUrl: directRes.glbBlobUrl, providerLabel: directRes.providerLabel };
+          }
           if (startJson.status === 'fallback_local') {
             throw new Error('__FALLBACK_LOCAL__');
           }

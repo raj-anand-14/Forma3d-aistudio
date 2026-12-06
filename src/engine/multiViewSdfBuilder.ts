@@ -1647,15 +1647,16 @@ export async function buildMultiViewSdfGroup(
   geom.computeBoundingSphere();
 
   // 7. MeshStandardMaterial with seamless 4-Direction Normal-Weighted + Alpha-Validated PBR Projection
+  const normalStrength = qualityTier === 'cinema' ? 0.82 : qualityTier === 'balanced' ? 0.62 : 0.45;
   const mat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(options.colorHex ?? '#ffffff'),
     map: atlasTex,
     normalMap: normalTex,
-    normalScale: new THREE.Vector2(0.5, 0.5),
-    roughness: options.roughness ?? 0.54,
+    normalScale: new THREE.Vector2(normalStrength, normalStrength),
+    roughness: options.roughness ?? 0.52,
     metalness: options.metalness ?? 0.06,
     flatShading: options.flatShading ?? false,
-    envMapIntensity: 0.92,
+    envMapIntensity: 0.96,
   });
 
   mat.onBeforeCompile = (shader) => {

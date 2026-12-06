@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Cloud, Cpu, KeyRound, Loader2, Save, Trash2, X } from 'lucide-react';
+import { getBrowserHfToken, setBrowserHfToken } from '../engine/browserAiEngine';
 import type { ServerCapabilities } from '../types/studio';
 
 interface SettingsModalProps {
@@ -61,8 +62,11 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   const [drafts, setDrafts] = useState<Partial<Record<SecretKeyName, string>>>({});
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [staticMode, setStaticMode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+
+  const maskBrowserVal = (v: string) => (v.length <= 8 ? '••••' : `${v.slice(0, 4)}••••${v.slice(-4)}`);
 
   useEffect(() => {
     if (!open) return;
@@ -71,17 +75,42 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
     setSavedMsg(null);
     setDrafts({});
     fetch('/api/settings')
-      .then((r) => r.json())
+      .then(async (r) => {
+        const ct = r.headers.get('content-type') || '';
+        if (!r.ok || !ct.includes('application/json')) throw new Error('STATIC_MODE');
+        return r.json();
+      })
       .then((d) => {
+        setStaticMode(false);
         if (d?.settings) setStatusMap(d.settings);
       })
-      .catch(() => setError('Could not load current settings from server.'))
+      .catch(() => {
+        setStaticMode(true);
+        const hfTok = getBrowserHfToken();
+        setStatusMap({
+          HF_TOKEN: { configured: Boolean(hfTok), masked: hfTok ? maskBrowserVal(hfTok) : '' },
+        });
+      })
       .finally(() => setLoading(false));
   }, [open]);
 
   if (!open) return null;
 
   const handleSave = async () => {
+    if (staticMode) {
+      const hfVal = drafts.HF_TOKEN?.trim();
+      if (!hfVal) {
+        setSavedMsg('Enter your free Hugging Face token to save in this browser.');
+        return;
+      }
+      setBrowserHfToken(hfVal);
+      setStatusMap({ HF_TOKEN: { configured: true, masked: maskBrowserVal(hfVal) } });
+      setDrafts({});
+      setSavedMsg('Saved Hugging Face token in browser storage for direct free GPU 3D generation.');
+      await onSaved();
+      return;
+    }
+
     const payload: Record<string, string> = {};
     for (const field of KEY_FIELDS) {
       const val = drafts[field.key]?.trim();
@@ -119,6 +148,13 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   };
 
   const handleClearKey = async (key: SecretKeyName) => {
+    if (staticMode && key === 'HF_TOKEN') {
+      setBrowserHfToken(null);
+      setStatusMap({ HF_TOKEN: { configured: false, masked: '' } });
+      setSavedMsg('Cleared browser Hugging Face token.');
+      await onSaved();
+      return;
+    }
     setSaving(true);
     setError(null);
     setSavedMsg(null);
@@ -213,7 +249,7 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
               </div>
             ) : (
               <div className="space-y-3">
-                {KEY_FIELDS.map((field) => {
+                {(staticMode ? KEY_FIELDS.filter((f) => f.key === 'HF_TOKEN') : KEY_FIELDS).map((field) => {
                   const st = statusMap[field.key];
                   return (
                     <div

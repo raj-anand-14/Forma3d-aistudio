@@ -429,9 +429,13 @@ function computeForegroundMaskOnRgba(
   for (const bi of borderIndices) {
     if (busyScene) {
       const p = bi * 4;
+      const bx = bi % w;
+      const by = Math.floor(bi / w);
       const isBlackMargin = data[p] < 18 && data[p + 1] < 18 && data[p + 2] < 18;
       const isWhiteMargin = data[p] > 240 && data[p + 1] > 240 && data[p + 2] > 240;
-      if (!isBlackMargin && !isWhiteMargin) continue;
+      // Never seed black-margin flood from the bottom center where dark pants/boots touch the crop edge
+      const onBottomCenter = by >= sY1 - 2 && bx > sX0 + boxW * 0.12 && bx < sX1 - boxW * 0.12;
+      if ((!isBlackMargin && !isWhiteMargin) || (isBlackMargin && onBottomCenter)) continue;
     }
     visited[bi] = 1;
     mask[bi] = 0;

@@ -3094,9 +3094,9 @@ async function startServer() {
           }
         }
 
-        // Step 1: TripoSG SDF Diffusion Geometry (crisp anatomy, hands, heads, legs)
-        const steps = qualityTier === 'fast' ? 24 : qualityTier === 'cinema' ? 45 : 32;
-        const targetFaces = qualityTier === 'cinema' ? 120000 : 80000;
+        // Step 1: TripoSG SDF Diffusion Geometry (crisp anatomy, faces, hands, clothing folds)
+        const steps = qualityTier === 'fast' ? 28 : qualityTier === 'cinema' ? 48 : 36;
+        const targetFaces = qualityTier === 'cinema' ? 200000 : 120000;
         const geomOut = await runGradioSingleStep(
           base,
           prefix,
@@ -3266,16 +3266,17 @@ async function startServer() {
           }
         }
 
-        const ssSteps = qualityTier === 'fast' ? 10 : qualityTier === 'cinema' ? 20 : 14;
-        const slatSteps = qualityTier === 'fast' ? 10 : qualityTier === 'cinema' ? 18 : 12;
-        const texSize = qualityTier === 'cinema' ? 1536 : 1024;
+        const ssSteps = qualityTier === 'fast' ? 12 : qualityTier === 'cinema' ? 22 : 16;
+        const slatSteps = qualityTier === 'fast' ? 12 : qualityTier === 'cinema' ? 20 : 14;
+        const simplify = qualityTier === 'cinema' ? 0.92 : 0.94;
+        const texSize = qualityTier === 'cinema' ? 2048 : 1024;
         hfJob.progress = Math.max(hfJob.progress, 48);
 
         const out = await runGradioSingleStep(
           base,
           prefix,
           genFn,
-          [cleanImgArg, [], false, numSeed, 7.5, ssSteps, 3.0, slatSteps, 'stochastic', 0.95, texSize],
+          [cleanImgArg, [], false, numSeed, 7.5, ssSteps, 3.0, slatSteps, 'stochastic', simplify, texSize],
           sessionHash,
         );
 
