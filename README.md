@@ -13,6 +13,32 @@ Forma3D Studio runs local foreground isolation (`RMBG-1.4`) at **$0 API cost** b
 | <img src="docs/images/urban_reign_cutout.png" alt="Background removed and tightly cropped Urban Reign characters" width="380" /> |
 | *Wallpaper background, sidebar text, watermark, and edge color spill automatically removed and centered.* |
 
+## Quality Target: Meshy.ai Reference Gallery
+
+These are screenshots of what a production image-to-3D agent (Meshy.ai) produces from the same *Urban Reign* duo image. Meshy's agent splits the two characters, redraws each one as a complete full-body figure on a clean background, then generates one textured 3D model per character (about 1.3M faces with PBR maps). Forma3D Studio is measured against these results.
+
+### Textured models (PBR)
+
+| Woman: Shun Ying Lee | | |
+| :---: | :---: | :---: |
+| <img src="docs/reference/meshy/01_woman_front_textured.jpg" width="240" /> | <img src="docs/reference/meshy/02_woman_side_textured.jpg" width="240" /> | <img src="docs/reference/meshy/03_woman_back_textured.jpg" width="240" /> |
+| *Front* | *Side* | *Back* |
+
+| Man: Brad Hawk | | |
+| :---: | :---: | :---: |
+| <img src="docs/reference/meshy/04_man_front_textured.jpg" width="240" /> | <img src="docs/reference/meshy/05_man_side_textured.jpg" width="240" /> | <img src="docs/reference/meshy/06_man_back_textured.jpg" width="240" /> |
+| *Front* | *Side* | *Back* |
+
+### Untextured clay mesh (1,312,254 faces)
+
+| Clay side view | Clay angled view |
+| :---: | :---: |
+| <img src="docs/reference/meshy/07_man_clay_side.jpg" width="300" /> | <img src="docs/reference/meshy/08_man_clay_angle.jpg" width="300" /> |
+
+> These are 2D screenshots used as a visual benchmark. They are not interactive 3D files.
+
+---
+
 ### View & Download the Real 3D Model Directly on GitHub
 
 GitHub natively renders `.stl` files in an **interactive, rotatable 3D viewer** right in your browser, and ships the full binary `.glb` for Blender, Unity, Unreal Engine, and web viewers:
