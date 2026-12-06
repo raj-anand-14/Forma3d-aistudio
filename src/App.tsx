@@ -47,10 +47,13 @@ import {
 import { buildMultiViewSdfGroup } from './engine/multiViewSdfBuilder';
 import { loadGlbToStudioGroup, loadSceneSubjectsToStudioGroup } from './engine/glbLoader';
 import {
+  getBrowserGeminiKey,
   getBrowserHfToken,
   runBrowserClipRecognition,
+  runBrowserDepthMap,
   runBrowserFreeHf3D,
   runBrowserRmbg,
+  runBrowserZero123MultiView,
   synthesizeBrowserTurnaroundCutouts,
 } from './engine/browserAiEngine';
 import { computeMeshStats } from './engine/printAndExport';
@@ -177,9 +180,9 @@ export default function App() {
   const [apiReady, setApiReady] = useState<boolean | null>(null);
   const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
 
-  // Generation settings (Auto Best + Balanced 4-View SDF default)
+  // Generation settings (Auto Best + H3.5 Cinema quality default)
   const [engine, setEngine] = useState<GenerationEngine>('auto');
-  const [qualityTier, setQualityTier] = useState<QualityTier>('balanced');
+  const [qualityTier, setQualityTier] = useState<QualityTier>('cinema');
   const [genMode, setGenMode] = useState<GenerationMode>('single');
   const [subjectType, setSubjectType] = useState<SubjectCategory>('auto');
   const [detail, setDetail] = useState<DetailLevel>('cinema');
@@ -292,13 +295,15 @@ export default function App() {
     } catch {
       // Static GitHub Pages mode: run RMBG-1.4 + CLIP in browser & direct free HF GPU Spaces!
     }
+    const hasBrowserGem = Boolean(getBrowserGeminiKey());
     setCapabilities({
-      geminiReady: false,
-      imageSynthModels: { fast: 'browser-depth-turnaround', cinema: 'browser-depth-turnaround' },
+      geminiReady: hasBrowserGem,
+      geminiModels: { vision: 'gemini-3.5-flash-lite', fallback: 'gemini-3.5-flash' },
+      imageSynthModels: { fast: 'Zero123++ (Free GPU)', cinema: 'Zero123++ (Free GPU)' },
       localAiModels: {
         backgroundRemoval: 'briaai/RMBG-1.4 (Browser)',
-        depthEstimation: '4-View Volumetric SDF (Browser)',
-        visionClassifier: 'Xenova/clip-vit-base-patch32 (Browser)',
+        depthEstimation: 'onnx-community/depth-anything-v2-small (Browser)',
+        visionClassifier: 'Xenova/clip-vit-base-patch32 + Depth (Browser)',
         localTurnaround: true,
       },
       cloudProviders: {
@@ -310,7 +315,7 @@ export default function App() {
       },
       hfZeroGpuCooldownSec: 0,
     });
-    setApiReady(false);
+    setApiReady(hasBrowserGem);
   }, []);
 
   useEffect(() => {
@@ -939,7 +944,8 @@ export default function App() {
             }
           }
           const prep = await generatePreparedImageSet(sourceRaw, activeSet, 1024);
-          frontForSynth = prep.preparedFor3DUrl;
+          // ALWAYS pass the transparent RGBA cutout (never solid white preparedFor3DUrl) so silhouettes stay spotless!
+          frontForSynth = prep.cutoutUrl || prep.preparedFor3DUrl;
         }
 
         const res = await fetch('/api/synthesize-views', {
@@ -970,34 +976,60 @@ export default function App() {
         }>(res);
 
         if (!data && frontForSynth) {
-          // Static GitHub Pages mode: synthesize clean transparent Back/Left/Right profiles from RMBG-1.4 cutout
-          const browserViews = await synthesizeBrowserTurnaroundCutouts(
-            frontForSynth,
-            angles,
-            recognition?.estimatedDepthRatio ?? 0.54,
-          );
+          // Static GitHub Pages mode: try REAL Zero123++ 6-view AI diffusion on free HF GPU first,
+          // then fall back to clean transparent-cutout orthographic profiles!
           const resolved: Partial<Record<'back' | 'left' | 'right', string>> = {};
-          setSynthNotice(
-            'Browser RMBG-1.4 cutout turnaround ready — click Generate 3D Model to sculpt a full 360° PBR .GLB on free Hugging Face GPU (TRELLIS / TripoSG / Hunyuan3D-2.1).',
-          );
-          setTurnaround((prev) => {
-            const next = { ...prev };
-            for (const a of angles) {
-              const imgUrl = browserViews[a] || frontForSynth;
-              resolved[a] = imgUrl;
-              next[a] = {
-                rawUrl: imgUrl,
-                cutoutUrl: imgUrl,
-                depthUrl: null,
-                status: 'ready',
-                source: 'local_estimated',
-                modelUsed: 'browser-rmbg-turnaround',
-                error: null,
-              };
-            }
-            return next;
-          });
-          return resolved;
+          try {
+            const z123 = await runBrowserZero123MultiView(frontForSynth, angles, seed);
+            setSynthNotice(
+              'Synthesized complete 360° AI turnaround views using Zero123++ (Free GPU). Click Generate 3D Model to sculpt your full PBR .GLB!',
+            );
+            setTurnaround((prev) => {
+              const next = { ...prev };
+              for (const a of angles) {
+                const imgUrl = z123.views[a] || frontForSynth;
+                resolved[a] = imgUrl;
+                next[a] = {
+                  rawUrl: imgUrl,
+                  cutoutUrl: imgUrl,
+                  depthUrl: null,
+                  status: 'ready',
+                  source: 'ai_synthesized',
+                  modelUsed: z123.modelUsed,
+                  error: null,
+                };
+              }
+              return next;
+            });
+            return resolved;
+          } catch {
+            const browserViews = await synthesizeBrowserTurnaroundCutouts(
+              frontForSynth,
+              angles,
+              recognition?.estimatedDepthRatio ?? 0.56,
+            );
+            setSynthNotice(
+              'Zero123++ GPU busy — generated clean transparent cutout turnaround previews. Click Generate 3D Model to sculpt a full 360° PBR .GLB on TRELLIS / TripoSG / Hunyuan3D-2.1!',
+            );
+            setTurnaround((prev) => {
+              const next = { ...prev };
+              for (const a of angles) {
+                const imgUrl = browserViews[a] || frontForSynth;
+                resolved[a] = imgUrl;
+                next[a] = {
+                  rawUrl: imgUrl,
+                  cutoutUrl: imgUrl,
+                  depthUrl: null,
+                  status: 'ready',
+                  source: 'local_estimated',
+                  modelUsed: 'browser-rmbg-turnaround',
+                  error: null,
+                };
+              }
+              return next;
+            });
+            return resolved;
+          }
         }
 
         setSynthNotice(data?.fallbackNotice ? String(data.fallbackNotice) : null);
@@ -1046,7 +1078,7 @@ export default function App() {
         setIsSynthesizingViews(false);
       }
     },
-    [frontImage, imgSettings, recognition, qualityTier, prompt, runNeuralRemoveBgRequest],
+    [frontImage, imgSettings, recognition, qualityTier, prompt, seed, runNeuralRemoveBgRequest],
   );
 
   const handleAngleOverrideUpload = async (
@@ -1667,7 +1699,13 @@ export default function App() {
               body: JSON.stringify({ dataUrl: imgUrl }),
             });
             const dJson = await safeJsonResponse<{ depthMapDataUrl?: string }>(dRes);
-            return dRes.ok && dJson?.depthMapDataUrl ? String(dJson.depthMapDataUrl) : null;
+            if (dRes.ok && dJson?.depthMapDataUrl) return String(dJson.depthMapDataUrl);
+            if (!dJson) {
+              // Static GitHub Pages mode: run real Depth-Anything-V2 directly in-browser!
+              const bDepth = await runBrowserDepthMap(imgUrl);
+              return bDepth.depthMapDataUrl;
+            }
+            return null;
           } catch {
             return null;
           }
@@ -3779,7 +3817,9 @@ export default function App() {
                                   }`}
                                 >
                                   {state.source === 'ai_synthesized'
-                                    ? 'Gemini'
+                                    ? state.modelUsed?.includes('Zero123')
+                                      ? 'Zero123++'
+                                      : 'Gemini AI'
                                     : state.source === 'local_estimated'
                                       ? 'Local Depth'
                                       : 'Upload'}

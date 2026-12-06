@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Cloud, Cpu, KeyRound, Loader2, Save, Trash2, X } from 'lucide-react';
-import { getBrowserHfToken, setBrowserHfToken } from '../engine/browserAiEngine';
+import {
+  getBrowserGeminiKey,
+  getBrowserHfToken,
+  setBrowserGeminiKey,
+  setBrowserHfToken,
+} from '../engine/browserAiEngine';
 import type { ServerCapabilities } from '../types/studio';
 
 interface SettingsModalProps {
@@ -87,7 +92,9 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
       .catch(() => {
         setStaticMode(true);
         const hfTok = getBrowserHfToken();
+        const gemKey = getBrowserGeminiKey();
         setStatusMap({
+          GEMINI_API_KEY: { configured: Boolean(gemKey), masked: gemKey ? maskBrowserVal(gemKey) : '' },
           HF_TOKEN: { configured: Boolean(hfTok), masked: hfTok ? maskBrowserVal(hfTok) : '' },
         });
       })
@@ -99,14 +106,21 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   const handleSave = async () => {
     if (staticMode) {
       const hfVal = drafts.HF_TOKEN?.trim();
-      if (!hfVal) {
-        setSavedMsg('Enter your free Hugging Face token to save in this browser.');
+      const gemVal = drafts.GEMINI_API_KEY?.trim();
+      if (!hfVal && !gemVal) {
+        setSavedMsg('Enter your free Gemini API key or Hugging Face token to save in this browser.');
         return;
       }
-      setBrowserHfToken(hfVal);
-      setStatusMap({ HF_TOKEN: { configured: true, masked: maskBrowserVal(hfVal) } });
+      if (gemVal) setBrowserGeminiKey(gemVal);
+      if (hfVal) setBrowserHfToken(hfVal);
+      const nextGem = getBrowserGeminiKey();
+      const nextHf = getBrowserHfToken();
+      setStatusMap({
+        GEMINI_API_KEY: { configured: Boolean(nextGem), masked: nextGem ? maskBrowserVal(nextGem) : '' },
+        HF_TOKEN: { configured: Boolean(nextHf), masked: nextHf ? maskBrowserVal(nextHf) : '' },
+      });
       setDrafts({});
-      setSavedMsg('Saved Hugging Face token in browser storage for direct free GPU 3D generation.');
+      setSavedMsg('Saved in browser storage and activated immediately for Gemini Vision + Free HF GPU 3D.');
       await onSaved();
       return;
     }
@@ -148,10 +162,16 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   };
 
   const handleClearKey = async (key: SecretKeyName) => {
-    if (staticMode && key === 'HF_TOKEN') {
-      setBrowserHfToken(null);
-      setStatusMap({ HF_TOKEN: { configured: false, masked: '' } });
-      setSavedMsg('Cleared browser Hugging Face token.');
+    if (staticMode) {
+      if (key === 'HF_TOKEN') setBrowserHfToken(null);
+      if (key === 'GEMINI_API_KEY') setBrowserGeminiKey(null);
+      const nextGem = getBrowserGeminiKey();
+      const nextHf = getBrowserHfToken();
+      setStatusMap({
+        GEMINI_API_KEY: { configured: Boolean(nextGem), masked: nextGem ? maskBrowserVal(nextGem) : '' },
+        HF_TOKEN: { configured: Boolean(nextHf), masked: nextHf ? maskBrowserVal(nextHf) : '' },
+      });
+      setSavedMsg(`Cleared browser ${key}.`);
       await onSaved();
       return;
     }
@@ -249,7 +269,10 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
               </div>
             ) : (
               <div className="space-y-3">
-                {(staticMode ? KEY_FIELDS.filter((f) => f.key === 'HF_TOKEN') : KEY_FIELDS).map((field) => {
+                {(staticMode
+                  ? KEY_FIELDS.filter((f) => f.key === 'GEMINI_API_KEY' || f.key === 'HF_TOKEN')
+                  : KEY_FIELDS
+                ).map((field) => {
                   const st = statusMap[field.key];
                   return (
                     <div
