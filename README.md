@@ -2,18 +2,16 @@
 
 **Image-to-3D & Multi-View 3D Reconstruction Studio** built with React, Three.js, local neural background segmentation (`RMBG-1.4`), depth estimation (`Depth-Anything-V2`), and a combined **Kaggle Free GPU (30 hrs/week NVIDIA T4×2) + Hugging Face GPU** native `.glb` pipeline.
 
-![Forma3D Studio Interactive 3D Workspace](docs/images/studio_3d_workspace.png)
-
 ---
 
 ## Visual Pipeline: Raw Photo → Background Removed & Cropped → Interactive 3D (`.glb` / `.stl`)
 
 Forma3D Studio runs local foreground isolation (`RMBG-1.4`) at **$0 API cost** before routing clean cutouts to your free **Kaggle T4×2 + Hugging Face GPU** cluster (or built-in 3D reconstruction engines) to produce watertight, textured 3D meshes.
 
-| 1. Background Removed & Cropped Cutout (`RMBG-1.4`) | 2. Reconstructed 360° 3D Model in Studio Viewport |
-| :---: | :---: |
-| <img src="docs/images/urban_reign_cutout.png" alt="Background removed and tightly cropped Urban Reign characters" width="380" /> | <img src="docs/images/studio_3d_workspace.png" alt="Forma3D Studio 3D WebGL view with snakeskin and butterfly-leather PBR" width="520" /> |
-| *Wallpaper background, sidebar text, watermark, and edge color spill automatically removed and centered.* | *37-part separated 2-character 3D assembly with procedural snakeskin & butterfly-leather PBR, interactive gizmos, and millimeter print scaling.* |
+| Background Removed & Cropped Cutout (`RMBG-1.4`) |
+| :---: |
+| <img src="docs/images/urban_reign_cutout.png" alt="Background removed and tightly cropped Urban Reign characters" width="380" /> |
+| *Wallpaper background, sidebar text, watermark, and edge color spill automatically removed and centered.* |
 
 ### View & Download the Real 3D Model Directly on GitHub
 
