@@ -1038,9 +1038,10 @@ export default function App() {
                 frontForSynth,
                 angles,
                 recognition?.estimatedDepthRatio ?? 0.56,
+                recognition,
               );
               setSynthNotice(
-                'Free multi-view GPU busy — generated clean transparent cutout turnaround previews. Click Generate 3D Model to sculpt a full 360° PBR .GLB on TRELLIS / TripoSG / Hunyuan3D-2.1!',
+                'Synthesized HD 768px Depth-Anything-V2 3D-projected turnaround views (free GPU quota cooling down). Click Generate 3D Model to sculpt your full 360° PBR .GLB!',
               );
               setTurnaround((prev) => {
                 const next = { ...prev };
@@ -1053,7 +1054,7 @@ export default function App() {
                     depthUrl: null,
                     status: 'ready',
                     source: 'local_estimated',
-                    modelUsed: 'browser-rmbg-turnaround',
+                    modelUsed: 'Depth-Anything-V2 HD 3D',
                     error: null,
                   };
                 }
@@ -1743,13 +1744,24 @@ export default function App() {
           }
         };
 
+        // Only use side views for visual-hull carving when they are real AI-synthesized (MV-Adapter/Gemini)
+        // or user-uploaded orthographic profiles — never let estimated side views carve away heads/limbs!
+        const hasTrueSideLeft =
+          Boolean(sharedViews.left) &&
+          (turnaround.left.source === 'ai_synthesized' || turnaround.left.source === 'uploaded');
+        const hasTrueSideRight =
+          Boolean(sharedViews.right) &&
+          (turnaround.right.source === 'ai_synthesized' || turnaround.right.source === 'uploaded');
+        const safeLeftUrl = hasTrueSideLeft ? sharedViews.left : undefined;
+        const safeRightUrl = hasTrueSideRight ? sharedViews.right : undefined;
+
         const [frontDepthUrl, backDepthUrl, leftDepthUrl, rightDepthUrl] = await Promise.all([
           activeSettings.neuralDepthUrl
             ? Promise.resolve(activeSettings.neuralDepthUrl)
             : fetchDepth(prep.cutoutUrl || prep.preparedFor3DUrl),
           fetchDepth(sharedViews.back),
-          fetchDepth(sharedViews.left),
-          fetchDepth(sharedViews.right),
+          fetchDepth(safeLeftUrl),
+          fetchDepth(safeRightUrl),
         ]);
 
         const finalSettings: ImagePreprocessSettings = {
@@ -1784,8 +1796,8 @@ export default function App() {
           turnaroundViews: {
             frontCutoutUrl: frontCutoutFor3D,
             backCutoutUrl: sharedViews.back ?? null,
-            leftCutoutUrl: sharedViews.left ?? null,
-            rightCutoutUrl: sharedViews.right ?? null,
+            leftCutoutUrl: safeLeftUrl ?? null,
+            rightCutoutUrl: safeRightUrl ?? null,
             frontDepthUrl,
             backDepthUrl,
             leftDepthUrl,

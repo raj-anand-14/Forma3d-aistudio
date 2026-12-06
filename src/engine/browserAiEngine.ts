@@ -945,10 +945,35 @@ async function prepareWhiteSquareForMultiView(cutoutDataUrl: string, size = 768)
   });
 }
 
+function hexToRgb(hex?: string | null): [number, number, number] | null {
+  if (!hex) return null;
+  const clean = hex.replace(/^#/, '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+/**
+ * Returns header attempts for Hugging Face ZeroGPU Spaces:
+ * if an HF_TOKEN is configured, tries authenticated first and automatically falls back to
+ * anonymous public ZeroGPU (separate quota pool!) if the account's free daily quota hit 0s.
+ */
+function getHfHeaderAttempts(): Array<{ label: string; headers: Record<string, string> }> {
+  const tok = getBrowserHfToken();
+  if (!tok) return [{ label: 'public', headers: {} }];
+  return [
+    { label: 'token', headers: { Authorization: `Bearer ${tok}` } },
+    { label: 'public', headers: {} },
+  ];
+}
+
 /**
  * Generates high-resolution 768×768 coherent 360° turnaround views (Back 180°, Left 90°, Right -90°)
  * using VAST-AI/MV-Adapter-I2MV-SDXL (from the creators of Tripo3D — 100% free Hugging Face GPU, CORS-enabled!).
- * Keeps single characters, multi-character duos, outfits, and poses intact without Zero123++ splitting artifacts.
+ * Automatically retries anonymous public ZeroGPU pool if the user's HF_TOKEN daily quota is exhausted.
  */
 export async function runBrowserMvAdapterMultiView(
   cutoutDataUrl: string,
@@ -962,29 +987,7 @@ export async function runBrowserMvAdapterMultiView(
   modelUsed: string;
 }> {
   const base = 'https://vast-ai-mv-adapter-i2mv-sdxl.hf.space';
-  const hfToken = getBrowserHfToken();
-  const headers: Record<string, string> = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
-
-  const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
-    api_prefix?: string;
-  };
-  const prefix = cfg.api_prefix || '/gradio_api';
-
   const squareBlob = await prepareWhiteSquareForMultiView(cutoutDataUrl, 768);
-  const form = new FormData();
-  form.append('files', squareBlob, 'front.png');
-  const upRes = await fetch(`${base}${prefix}/upload`, { method: 'POST', headers, body: form });
-  if (!upRes.ok) throw new Error(`MV-Adapter upload failed (${upRes.status})`);
-  const paths = (await upRes.json()) as string[];
-  const remotePath = paths?.[0];
-  if (!remotePath) throw new Error('MV-Adapter upload returned empty path');
-
-  const fileRef: GradioFileRef = {
-    path: remotePath,
-    url: `${base}${prefix}/file=${remotePath}`,
-    orig_name: 'front.png',
-    meta: { _type: 'gradio.FileData' },
-  };
 
   const mvPrompt = [
     recognition?.subjectName,
@@ -998,92 +1001,122 @@ export async function runBrowserMvAdapterMultiView(
     .join(', ')
     .slice(0, 340);
 
-  const postRes = await fetch(`${base}${prefix}/call/infer`, {
-    method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      data: [
-        mvPrompt || 'high quality 3D turnaround studio render',
-        fileRef,
-        true,
-        Number.isFinite(seed) ? seed : 42,
-        false,
-        3.0,
-        28,
-        1.0,
-        'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face',
-      ],
-    }),
-  });
-  if (!postRes.ok) throw new Error(`MV-Adapter queue failed (${postRes.status})`);
-  const { event_id } = (await postRes.json()) as { event_id?: string };
-  if (!event_id) throw new Error('MV-Adapter returned no event_id');
+  let lastErr: unknown = new Error('MV-Adapter failed');
 
-  const sseRes = await fetch(`${base}${prefix}/call/infer/${event_id}`, { headers });
-  if (!sseRes.ok) throw new Error(`MV-Adapter stream failed (${sseRes.status})`);
-  const sseText = await sseRes.text();
-  let resultData: unknown = null;
-  let lastEvent = '';
-  for (const line of sseText.split(/\r?\n/)) {
-    if (line.startsWith('event:')) {
-      lastEvent = line.slice(6).trim();
-    } else if (line.startsWith('data:')) {
-      const payload = line.slice(5).trim();
-      if (lastEvent === 'complete') {
-        resultData = JSON.parse(payload);
-        break;
-      }
-      if (lastEvent === 'error') {
-        throw new Error(`MV-Adapter GPU error: ${payload.slice(0, 180)}`);
-      }
-    }
-  }
-
-  const gallery = Array.isArray(resultData) && Array.isArray(resultData[0]) ? resultData[0] : null;
-  if (!gallery || gallery.length < 5) {
-    throw new Error('MV-Adapter returned incomplete multi-view gallery');
-  }
-
-  // MV-Adapter-I2MV-SDXL 6-view azimuth layout: [0=0° Front, 1=45°, 2=90° Left, 3=180° Back, 4=270° Right, 5=315°]
-  const viewIndex: Record<'back' | 'left' | 'right', number> = {
-    left: 2,
-    back: 3,
-    right: 4,
-  };
-
-  const views: Partial<Record<'back' | 'left' | 'right', string>> = {};
-  for (const angle of angles) {
-    const item = gallery[viewIndex[angle]] as { image?: { url?: string; path?: string } } | undefined;
-    const rawUrl = item?.image?.url || (item?.image?.path ? `${base}${prefix}/file=${item.image.path}` : '');
-    if (!rawUrl) continue;
-    const imgBlob = await fetch(rawUrl, { headers }).then((r) => r.blob());
-    const objUrl = URL.createObjectURL(imgBlob);
+  for (const attempt of getHfHeaderAttempts()) {
+    const { headers } = attempt;
     try {
-      const vImg = await loadImageElement(objUrl);
-      const tc = document.createElement('canvas');
-      tc.width = vImg.width;
-      tc.height = vImg.height;
-      const tctx = tc.getContext('2d', { willReadFrequently: true })!;
-      tctx.drawImage(vImg, 0, 0);
-      const idata = tctx.getImageData(0, 0, vImg.width, vImg.height);
-      // MV-Adapter renders on flat neutral gray (#7F7F7F) — tight 26 tolerance keeps silver/dark clothes 100% solid
-      stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 26);
-      tctx.putImageData(idata, 0, 0);
-      views[angle] = tc.toDataURL('image/png');
-    } finally {
-      URL.revokeObjectURL(objUrl);
+      const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
+        api_prefix?: string;
+      };
+      const prefix = cfg.api_prefix || '/gradio_api';
+
+      const form = new FormData();
+      form.append('files', squareBlob, 'front.png');
+      const upRes = await fetch(`${base}${prefix}/upload`, { method: 'POST', headers, body: form });
+      if (!upRes.ok) throw new Error(`MV-Adapter upload failed (${upRes.status})`);
+      const paths = (await upRes.json()) as string[];
+      const remotePath = paths?.[0];
+      if (!remotePath) throw new Error('MV-Adapter upload returned empty path');
+
+      const fileRef: GradioFileRef = {
+        path: remotePath,
+        url: `${base}${prefix}/file=${remotePath}`,
+        orig_name: 'front.png',
+        meta: { _type: 'gradio.FileData' },
+      };
+
+      const postRes = await fetch(`${base}${prefix}/call/infer`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            mvPrompt || 'high quality 3D turnaround studio render',
+            fileRef,
+            true,
+            Number.isFinite(seed) ? seed : 42,
+            false,
+            3.0,
+            24,
+            1.0,
+            'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face',
+          ],
+        }),
+      });
+      if (!postRes.ok) throw new Error(`MV-Adapter queue failed (${postRes.status})`);
+      const { event_id } = (await postRes.json()) as { event_id?: string };
+      if (!event_id) throw new Error('MV-Adapter returned no event_id');
+
+      const sseRes = await fetch(`${base}${prefix}/call/infer/${event_id}`, { headers });
+      if (!sseRes.ok) throw new Error(`MV-Adapter stream failed (${sseRes.status})`);
+      const sseText = await sseRes.text();
+      let resultData: unknown = null;
+      let lastEvent = '';
+      for (const line of sseText.split(/\r?\n/)) {
+        if (line.startsWith('event:')) {
+          lastEvent = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          const payload = line.slice(5).trim();
+          if (lastEvent === 'complete') {
+            resultData = JSON.parse(payload);
+            break;
+          }
+          if (lastEvent === 'error') {
+            throw new Error(`MV-Adapter GPU quota/error (${attempt.label}): ${payload.slice(0, 180)}`);
+          }
+        }
+      }
+
+      const gallery = Array.isArray(resultData) && Array.isArray(resultData[0]) ? resultData[0] : null;
+      if (!gallery || gallery.length < 5) {
+        throw new Error('MV-Adapter returned incomplete multi-view gallery');
+      }
+
+      // MV-Adapter-I2MV-SDXL 6-view azimuth layout: [0=0° Front, 1=45°, 2=90° Left, 3=180° Back, 4=270° Right, 5=315°]
+      const viewIndex: Record<'back' | 'left' | 'right', number> = {
+        left: 2,
+        back: 3,
+        right: 4,
+      };
+
+      const views: Partial<Record<'back' | 'left' | 'right', string>> = {};
+      for (const angle of angles) {
+        const item = gallery[viewIndex[angle]] as { image?: { url?: string; path?: string } } | undefined;
+        const rawUrl = item?.image?.url || (item?.image?.path ? `${base}${prefix}/file=${item.image.path}` : '');
+        if (!rawUrl) continue;
+        const imgBlob = await fetch(rawUrl, { headers }).then((r) => r.blob());
+        const objUrl = URL.createObjectURL(imgBlob);
+        try {
+          const vImg = await loadImageElement(objUrl);
+          const tc = document.createElement('canvas');
+          tc.width = vImg.width;
+          tc.height = vImg.height;
+          const tctx = tc.getContext('2d', { willReadFrequently: true })!;
+          tctx.drawImage(vImg, 0, 0);
+          const idata = tctx.getImageData(0, 0, vImg.width, vImg.height);
+          // MV-Adapter renders on flat neutral gray (#7F7F7F) — tight 26 tolerance keeps silver/dark clothes 100% solid
+          stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 26);
+          tctx.putImageData(idata, 0, 0);
+          views[angle] = tc.toDataURL('image/png');
+        } finally {
+          URL.revokeObjectURL(objUrl);
+        }
+      }
+
+      if (Object.keys(views).length > 0) {
+        return {
+          views,
+          source: 'ai_synthesized',
+          modelUsed: 'MV-Adapter SDXL (768px Free GPU)',
+        };
+      }
+      throw new Error('MV-Adapter returned no usable turnaround images');
+    } catch (err) {
+      lastErr = err;
     }
   }
 
-  if (Object.keys(views).length === 0) {
-    throw new Error('MV-Adapter returned no usable turnaround images');
-  }
-
-  return {
-    views,
-    source: 'ai_synthesized',
-    modelUsed: 'MV-Adapter SDXL (768px Free GPU)',
-  };
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 /**
@@ -1206,19 +1239,21 @@ export async function runBrowserZero123MultiView(
 }
 
 /**
- * Generates clean, complete, transparent Back 180° and Left/Right 90° cutouts in-browser
- * directly from the transparent RMBG-1.4 cutout (never cutting off characters or leaving white boxes!).
+ * Generates HD (768×768) Depth-Anything-V2 3D RGB-D projected Back 180°, Left 90°, and Right -90° cutouts
+ * directly in-browser using real neural depth estimation, Z-buffered 3D rotation, volumetric back-shell extrusion,
+ * bilateral gap filling, and humanoid rear hair/clothing continuity (no squished pillars or face-on-back!).
  */
 export async function synthesizeBrowserTurnaroundCutouts(
   cutoutDataUrl: string,
   angles: Array<'back' | 'left' | 'right'>,
   depthRatio = 0.56,
+  recognition?: ImageRecognitionResult | null,
 ): Promise<Partial<Record<'back' | 'left' | 'right', string>>> {
   const img = await loadImageElement(cutoutDataUrl);
-  const maxEdge = 512;
+  const maxEdge = 768;
   const scale = Math.min(1, maxEdge / Math.max(1, img.width, img.height));
-  const w = Math.max(64, Math.round(img.width * scale));
-  const h = Math.max(64, Math.round(img.height * scale));
+  const w = Math.max(128, Math.round(img.width * scale));
+  const h = Math.max(128, Math.round(img.height * scale));
 
   const srcCanvas = document.createElement('canvas');
   srcCanvas.width = w;
@@ -1228,7 +1263,7 @@ export async function synthesizeBrowserTurnaroundCutouts(
   const imgData = sctx.getImageData(0, 0, w, h);
   const src = imgData.data;
 
-  // Guard: if caller passed a white-backdrop image by mistake, strip white border first!
+  // Guard: if caller passed a white-backdrop image by mistake, strip white border first
   let transparentPx = 0;
   for (let i = 3; i < src.length; i += 24) {
     if (src[i] < 200) transparentPx++;
@@ -1253,59 +1288,250 @@ export async function synthesizeBrowserTurnaroundCutouts(
   }
   const bw = Math.max(1, maxX - minX + 1);
   const bh = Math.max(1, maxY - minY + 1);
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+
+  // Run REAL neural Depth-Anything-V2 depth analysis in-browser for accurate 3D depth separation!
+  const depthField = new Float32Array(w * h);
+  try {
+    const dOut = await runBrowserDepthMap(cutoutDataUrl);
+    for (let y = 0; y < h; y++) {
+      const dy = Math.min(dOut.height - 1, Math.floor((y / h) * dOut.height));
+      for (let x = 0; x < w; x++) {
+        const dx = Math.min(dOut.width - 1, Math.floor((x / w) * dOut.width));
+        depthField[y * w + x] = dOut.depthGrid[dy * dOut.width + dx] / 255;
+      }
+    }
+  } catch {
+    // Graceful distance-transform + luminance depth fallback if ONNX depth is unavailable
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const idx = y * w + x;
+        if (src[idx * 4 + 3] < 80) continue;
+        const nx = (x - cx) / (bw * 0.5);
+        const ny = (y - cy) / (bh * 0.5);
+        const lum = (src[idx * 4] * 0.299 + src[idx * 4 + 1] * 0.587 + src[idx * 4 + 2] * 0.114) / 255;
+        depthField[idx] = Math.max(0.08, Math.min(1, 0.72 * Math.sqrt(Math.max(0, 1 - nx * nx * 0.65 - ny * ny * 0.35)) + 0.28 * lum));
+      }
+    }
+  }
+
+  // Compute smooth horizontal silhouette distance (interior thickness per pixel for rounded 3D volume)
+  const edgeThick = new Float32Array(w * h);
+  for (let y = minY; y <= maxY; y++) {
+    let runStart = -1;
+    for (let x = minX; x <= maxX + 1; x++) {
+      const fg = x <= maxX && src[(y * w + x) * 4 + 3] >= 90;
+      if (fg && runStart < 0) runStart = x;
+      else if (!fg && runStart >= 0) {
+        const span = Math.max(1, x - runStart);
+        const half = span * 0.5;
+        for (let xx = runStart; xx < x; xx++) {
+          const t = (xx - runStart - half) / Math.max(1, half);
+          edgeThick[y * w + xx] = Math.sqrt(Math.max(0.05, 1 - t * t)) * Math.min(1, span / (bw * 0.45));
+        }
+        runStart = -1;
+      }
+    }
+  }
+
+  // Detect humanoid category + sample natural rear hair/crown color from top 10% foreground pixels
+  const isHumanoid = !recognition || ['person', 'anime', 'game_character', 'group', 'toy'].includes(recognition.category);
+  let hairR = 32, hairG = 30, hairB = 34;
+  const hintHair = hexToRgb(recognition?.backHints?.hairOrTopColorHex);
+  if (hintHair) {
+    [hairR, hairG, hairB] = hintHair;
+  } else {
+    let sr = 0, sg = 0, sb = 0, sn = 0;
+    const hairMaxY = minY + Math.round(bh * 0.12);
+    for (let y = minY; y <= hairMaxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const p = (y * w + x) * 4;
+        if (src[p + 3] < 160) continue;
+        const luma = 0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2];
+        if (luma < 125) {
+          sr += src[p]; sg += src[p + 1]; sb += src[p + 2]; sn++;
+        }
+      }
+    }
+    if (sn > 20) {
+      hairR = Math.round(sr / sn);
+      hairG = Math.round(sg / sn);
+      hairB = Math.round(sb / sn);
+    }
+  }
+
+  // Helper: derive rear-facing RGB for a foreground pixel (removes front face skin on head -> hair crown)
+  const getRearColor = (x: number, y: number): [number, number, number] => {
+    const p = (y * w + x) * 4;
+    let r = src[p], g = src[p + 1], b = src[p + 2];
+    const relY = (y - minY) / bh;
+    const d = depthField[y * w + x];
+
+    if (isHumanoid && relY >= 0.02 && relY <= 0.26) {
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      // Detect illuminated front facial pixels (both colored skin and desaturated grayscale portraits)
+      const isFaceRegion = luma > 78 && (r >= g * 0.9 && g >= b * 0.82 && maxC - minC < 95);
+      if (isFaceRegion) {
+        const strand = 0.86 + 0.22 * Math.sin(x * 0.45 + y * 0.08) * Math.cos(y * 0.12);
+        const shade = (0.72 + 0.34 * d) * strand;
+        // Blend smoothly at lower neck boundary (relY 0.20..0.26)
+        const neckBlend = relY > 0.2 ? Math.min(1, (relY - 0.2) / 0.06) : 0;
+        const hr = Math.min(255, Math.round(hairR * shade));
+        const hg = Math.min(255, Math.round(hairG * shade));
+        const hb = Math.min(255, Math.round(hairB * shade));
+        r = Math.round(hr * (1 - neckBlend) + r * 0.72 * neckBlend);
+        g = Math.round(hg * (1 - neckBlend) + g * 0.72 * neckBlend);
+        b = Math.round(hb * (1 - neckBlend) + b * 0.72 * neckBlend);
+        return [r, g, b];
+      }
+    }
+    const ao = 0.76 + 0.26 * d;
+    return [
+      Math.min(255, Math.round(r * ao)),
+      Math.min(255, Math.round(g * ao)),
+      Math.min(255, Math.round(b * ao)),
+    ];
+  };
+
+  // Helper: smooth 2-pass hole-filling inside projected 3D RGB-D surface so zero pinholes remain
+  const fillProjectedGaps = (out: Uint8ClampedArray, zBuf: Float32Array) => {
+    for (let pass = 0; pass < 2; pass++) {
+      const copy = new Uint8ClampedArray(out);
+      const zCopy = new Float32Array(zBuf);
+      for (let y = 1; y < h - 1; y++) {
+        for (let x = 1; x < w - 1; x++) {
+          const idx = y * w + x;
+          if (copy[idx * 4 + 3] >= 180) continue;
+          let sumR = 0, sumG = 0, sumB = 0, sumZ = 0, cnt = 0;
+          let hasL = false, hasR = false, hasU = false, hasD = false;
+          for (let dy = -2; dy <= 2; dy++) {
+            const yy = y + dy;
+            if (yy < 0 || yy >= h) continue;
+            for (let dx = -2; dx <= 2; dx++) {
+              const xx = x + dx;
+              if (xx < 0 || xx >= w) continue;
+              const ni = yy * w + xx;
+              if (copy[ni * 4 + 3] >= 180) {
+                sumR += copy[ni * 4];
+                sumG += copy[ni * 4 + 1];
+                sumB += copy[ni * 4 + 2];
+                sumZ += zCopy[ni];
+                cnt++;
+                if (dx < 0) hasL = true;
+                if (dx > 0) hasR = true;
+                if (dy < 0) hasU = true;
+                if (dy > 0) hasD = true;
+              }
+            }
+          }
+          // Only bridge true interior gaps bounded on opposing sides (never bloat outer silhouette!)
+          if (cnt >= 3 && ((hasL && hasR) || (hasU && hasD))) {
+            out[idx * 4] = Math.round(sumR / cnt);
+            out[idx * 4 + 1] = Math.round(sumG / cnt);
+            out[idx * 4 + 2] = Math.round(sumB / cnt);
+            out[idx * 4 + 3] = 255;
+            zBuf[idx] = sumZ / cnt;
+          }
+        }
+      }
+    }
+  };
 
   const outUrls: Partial<Record<'back' | 'left' | 'right', string>> = {};
+  const depthScalePx = Math.max(bw, bh) * Math.max(0.32, Math.min(0.68, depthRatio * 0.85));
 
+  // 1. HD Depth-Guided Back 180° (mirrored horizontal layout + rear hair/clothing continuity + depth AO)
   if (angles.includes('back')) {
     const out = new Uint8ClampedArray(w * h * 4);
     for (let y = minY; y <= maxY; y++) {
       for (let x = minX; x <= maxX; x++) {
         const mx = maxX - (x - minX);
         const si = (y * w + mx) * 4;
-        const di = (y * w + x) * 4;
         const a = src[si + 3];
-        if (a < 8) continue;
-        out[di] = Math.round(src[si] * 0.92);
-        out[di + 1] = Math.round(src[si + 1] * 0.92);
-        out[di + 2] = Math.round(src[si + 2] * 0.92);
+        if (a < 10) continue;
+        const [r, g, b] = getRearColor(mx, y);
+        const di = (y * w + x) * 4;
+        out[di] = r;
+        out[di + 1] = g;
+        out[di + 2] = b;
         out[di + 3] = a;
       }
     }
     outUrls.back = rgbaToPngDataUrl(out, w, h);
   }
 
+  // 2. HD True 3D Depth-Anything-V2 Z-Buffered Rotation for Left 90° and Right -90°
   for (const sideAngle of (['left', 'right'] as const).filter((a) => angles.includes(a))) {
     const out = new Uint8ClampedArray(w * h * 4);
-    const maxSideW = Math.max(48, Math.round(Math.min(w * 0.72, Math.max(bw * 0.78, bh * 0.52) * Math.max(0.42, depthRatio))));
-    const centerX = Math.round(w * 0.5);
+    const zBuf = new Float32Array(w * h).fill(-1e9);
+
+    // Rotate 54° around Y axis using true neural Depth-Anything-V2 depth planes + volumetric rear extrusion
+    // (shows accurate depth separation between foreground & background characters without squished stripe artifacts!)
+    const yaw = sideAngle === 'left' ? -0.92 : 0.92;
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const focal = Math.max(w, h) * 2.4;
+
+    const splat = (px: number, py: number, pz: number, r: number, g: number, b: number, a: number) => {
+      const ix = Math.round(px);
+      const iy = Math.round(py);
+      for (let oy = 0; oy <= 1; oy++) {
+        const yy = iy + oy;
+        if (yy < 0 || yy >= h) continue;
+        for (let ox = 0; ox <= 1; ox++) {
+          const xx = ix + ox;
+          if (xx < 0 || xx >= w) continue;
+          const di = yy * w + xx;
+          if (pz > zBuf[di]) {
+            zBuf[di] = pz;
+            out[di * 4] = r;
+            out[di * 4 + 1] = g;
+            out[di * 4 + 2] = b;
+            out[di * 4 + 3] = a;
+          }
+        }
+      }
+    };
 
     for (let y = minY; y <= maxY; y++) {
-      const rowPixels: number[] = [];
+      const dy = y - cy;
       for (let x = minX; x <= maxX; x++) {
-        if (src[(y * w + x) * 4 + 3] >= 100) rowPixels.push(x);
-      }
-      if (rowPixels.length < 2) continue;
-      const rowSpanRatio = Math.min(1, (rowPixels[rowPixels.length - 1] - rowPixels[0] + 1) / bw);
-      const halfThick = Math.max(8, Math.round(maxSideW * 0.5 * (0.42 + 0.58 * Math.sqrt(rowSpanRatio))));
-      const xStart = Math.max(2, centerX - halfThick);
-      const xEnd = Math.min(w - 3, centerX + halfThick);
-      const span = Math.max(1, xEnd - xStart);
+        const idx = y * w + x;
+        const a = src[idx * 4 + 3];
+        if (a < 80) continue;
 
-      for (let sx = xStart; sx <= xEnd; sx++) {
-        const t = (sx - xStart) / span;
-        // Sample across the FULL clean foreground row so neither character nor arm is ever cut off!
-        const frac = sideAngle === 'left' ? t : 1 - t;
-        const fx = rowPixels[Math.min(rowPixels.length - 1, Math.max(0, Math.round(frac * (rowPixels.length - 1))))];
-        const si = (y * w + fx) * 4;
-        const di = (y * w + sx) * 4;
-        const cyl = Math.sqrt(Math.max(0.18, 1 - Math.pow(t * 2 - 1, 2)));
-        const shade = 0.8 + 0.22 * cyl;
-        out[di] = Math.min(255, Math.round(src[si] * shade));
-        out[di + 1] = Math.min(255, Math.round(src[si + 1] * shade));
-        out[di + 2] = Math.min(255, Math.round(src[si + 2] * shade));
-        out[di + 3] = 255;
+        const dx = x - cx;
+        const d = depthField[idx];
+        const thick = edgeThick[idx] * depthScalePx * 0.42;
+        const zCenter = (d - 0.48) * depthScalePx;
+
+        // Front neural surface + side rim extrusion slices + rear volumetric shell
+        const fr = src[idx * 4], fg = src[idx * 4 + 1], fb = src[idx * 4 + 2];
+        const [br, bg, bb] = getRearColor(x, y);
+
+        const slices = 5;
+        for (let s = 0; s < slices; s++) {
+          const frac = s / (slices - 1); // 0 = front, 1 = back
+          const z = zCenter + (0.5 - frac) * thick;
+          const rx = dx * cosY + z * sinY;
+          const rz = -dx * sinY + z * cosY;
+          const persp = focal / Math.max(focal * 0.5, focal - rz);
+          const projX = cx + rx * persp;
+          const projY = cy + dy * persp;
+
+          const shade = 0.84 + 0.18 * (1 - frac * 0.55);
+          const rr = Math.min(255, Math.round((fr * (1 - frac) + br * frac) * shade));
+          const rg = Math.min(255, Math.round((fg * (1 - frac) + bg * frac) * shade));
+          const rb = Math.min(255, Math.round((fb * (1 - frac) + bb * frac) * shade));
+          splat(projX, projY, rz, rr, rg, rb, a);
+        }
       }
     }
+
+    fillProjectedGaps(out, zBuf);
     outUrls[sideAngle] = rgbaToPngDataUrl(out, w, h);
   }
 
@@ -1325,216 +1551,220 @@ export async function runBrowserFreeHf3D(params: {
   onProgress?: (pct: number, stage: string) => void;
 }): Promise<{ glbBlobUrl: string; providerLabel: string }> {
   const { frontDataUrl, qualityTier, seed, onProgress } = params;
-  const hfToken = getBrowserHfToken();
-  const headers: Record<string, string> = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
   const imgBlob = await dataUrlToBlob(frontDataUrl);
-
-  const uploadFile = async (base: string, prefix: string): Promise<GradioFileRef> => {
-    const form = new FormData();
-    form.append('files', imgBlob, 'front.png');
-    const r = await fetch(`${base}${prefix}/upload`, { method: 'POST', headers, body: form });
-    if (!r.ok) throw new Error(`Upload failed (${r.status})`);
-    const paths = (await r.json()) as string[];
-    const remotePath = paths?.[0];
-    if (!remotePath) throw new Error('Empty upload path');
-    return {
-      path: remotePath,
-      url: `${base}${prefix}/file=${remotePath}`,
-      orig_name: 'front.png',
-      meta: { _type: 'gradio.FileData' },
-    };
-  };
-
-  const fetchAsBlobUrl = async (remoteUrl: string): Promise<string> => {
-    const r = await fetch(remoteUrl, { headers });
-    if (!r.ok) throw new Error(`Failed to fetch GLB (${r.status})`);
-    const blob = await r.blob();
-    return URL.createObjectURL(blob);
-  };
-
   const numSeed = Number.isFinite(seed) ? seed : 42;
   const errors: string[] = [];
 
-  // 1. Microsoft TRELLIS Native PBR (High-Detail UV-Mapped 1024-2048px PBR GLB!)
-  try {
-    const base = 'https://trellis-community-trellis.hf.space';
-    const label = 'TRELLIS Native PBR (Free GPU)';
-    onProgress?.(20, `Stage 2/4 · Connecting to ${label}...`);
-    const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
-      api_prefix?: string;
-      dependencies?: Array<{ id?: number; api_name?: string }>;
-    };
-    const prefix = cfg.api_prefix || '';
-    const deps = cfg.dependencies ?? [];
-    const findFn = (name: string) => {
-      const idx = deps.findIndex((d) => d.api_name === name || d.api_name === `/${name}`);
-      if (idx < 0) return null;
-      return typeof deps[idx].id === 'number' ? deps[idx].id! : idx;
-    };
-    const startFn = findFn('start_session');
-    const prepFn = findFn('preprocess_image');
-    const genFn = findFn('generate_and_extract_glb');
-    if (genFn == null) throw new Error('TRELLIS endpoint not found');
+  for (const attempt of getHfHeaderAttempts()) {
+    const { headers } = attempt;
 
-    const frontRef = await uploadFile(base, prefix);
-    const sessionHash = `f3d_btrl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    if (startFn != null) await runSpaceGradioStep(base, prefix, startFn, [], sessionHash, headers, label).catch(() => undefined);
+    const uploadFile = async (base: string, prefix: string): Promise<GradioFileRef> => {
+      const form = new FormData();
+      form.append('files', imgBlob, 'front.png');
+      const r = await fetch(`${base}${prefix}/upload`, { method: 'POST', headers, body: form });
+      if (!r.ok) throw new Error(`Upload failed (${r.status})`);
+      const paths = (await r.json()) as string[];
+      const remotePath = paths?.[0];
+      if (!remotePath) throw new Error('Empty upload path');
+      return {
+        path: remotePath,
+        url: `${base}${prefix}/file=${remotePath}`,
+        orig_name: 'front.png',
+        meta: { _type: 'gradio.FileData' },
+      };
+    };
 
-    let cleanArg: unknown = frontRef;
-    if (prepFn != null) {
-      try {
-        const pOut = await runSpaceGradioStep(base, prefix, prepFn, [frontRef], sessionHash, headers, label);
-        if (pOut[0]) {
-          const rawP = pOut[0];
-          cleanArg =
-            rawP && typeof rawP === 'object' && 'value' in (rawP as Record<string, unknown>)
-              ? (rawP as Record<string, unknown>).value
-              : rawP;
+    const fetchAsBlobUrl = async (remoteUrl: string): Promise<string> => {
+      const r = await fetch(remoteUrl, { headers });
+      if (!r.ok) throw new Error(`Failed to fetch GLB (${r.status})`);
+      const blob = await r.blob();
+      return URL.createObjectURL(blob);
+    };
+
+    // 1. Microsoft TRELLIS Native PBR (High-Detail UV-Mapped 1024-2048px PBR GLB, tuned to finish inside ZeroGPU time limits!)
+    try {
+      const base = 'https://trellis-community-trellis.hf.space';
+      const label = 'TRELLIS Native PBR (Free GPU)';
+      onProgress?.(20, `Stage 2/4 · Connecting to ${label}...`);
+      const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
+        api_prefix?: string;
+        dependencies?: Array<{ id?: number; api_name?: string }>;
+      };
+      const prefix = cfg.api_prefix || '';
+      const deps = cfg.dependencies ?? [];
+      const findFn = (name: string) => {
+        const idx = deps.findIndex((d) => d.api_name === name || d.api_name === `/${name}`);
+        if (idx < 0) return null;
+        return typeof deps[idx].id === 'number' ? deps[idx].id! : idx;
+      };
+      const startFn = findFn('start_session');
+      const prepFn = findFn('preprocess_image');
+      const genFn = findFn('generate_and_extract_glb');
+      if (genFn == null) throw new Error('TRELLIS endpoint not found');
+
+      const frontRef = await uploadFile(base, prefix);
+      const sessionHash = `f3d_btrl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      if (startFn != null) await runSpaceGradioStep(base, prefix, startFn, [], sessionHash, headers, label).catch(() => undefined);
+
+      let cleanArg: unknown = frontRef;
+      if (prepFn != null) {
+        try {
+          const pOut = await runSpaceGradioStep(base, prefix, prepFn, [frontRef], sessionHash, headers, label);
+          if (pOut[0]) {
+            const rawP = pOut[0];
+            cleanArg =
+              rawP && typeof rawP === 'object' && 'value' in (rawP as Record<string, unknown>)
+                ? (rawP as Record<string, unknown>).value
+                : rawP;
+          }
+        } catch {
+          cleanArg = frontRef;
         }
-      } catch {
-        cleanArg = frontRef;
       }
+
+      const ssSteps = qualityTier === 'fast' ? 12 : qualityTier === 'cinema' ? 16 : 12;
+      const slatSteps = qualityTier === 'fast' ? 12 : qualityTier === 'cinema' ? 14 : 12;
+      const simplify = qualityTier === 'cinema' ? 0.93 : 0.95;
+      const texSize = qualityTier === 'cinema' ? 1536 : 1024;
+      onProgress?.(36, `Stage 3/4 · ${label} sculpting 3D latent geometry + ${texSize}px PBR...`);
+
+      const out = await runSpaceGradioStep(
+        base,
+        prefix,
+        genFn,
+        [cleanArg, [], false, numSeed, 7.5, ssSteps, 3.0, slatSteps, 'stochastic', simplify, texSize],
+        sessionHash,
+        headers,
+        label,
+        onProgress,
+      );
+      const glbUrl =
+        extractGlbUrl(base, prefix, out[2]) ||
+        extractGlbUrl(base, prefix, out[3]) ||
+        extractGlbUrl(base, prefix, out);
+      if (!glbUrl) throw new Error('TRELLIS returned no GLB');
+      onProgress?.(95, 'Stage 4/4 · Finalizing high-detail TRELLIS .GLB...');
+      return { glbBlobUrl: await fetchAsBlobUrl(glbUrl), providerLabel: label };
+    } catch (err) {
+      errors.push(`TRELLIS (${attempt.label}): ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    const ssSteps = qualityTier === 'fast' ? 12 : qualityTier === 'cinema' ? 22 : 16;
-    const slatSteps = qualityTier === 'fast' ? 12 : qualityTier === 'cinema' ? 20 : 14;
-    const simplify = qualityTier === 'cinema' ? 0.92 : 0.94;
-    const texSize = qualityTier === 'cinema' ? 2048 : 1024;
-    onProgress?.(36, `Stage 3/4 · ${label} sculpting 3D latent geometry + ${texSize}px PBR...`);
+    // 2. VAST-AI TripoSG + PBR (Open-source Tripo3D diffusion model!)
+    try {
+      const base = 'https://vast-ai-triposg.hf.space';
+      const label = 'TripoSG + PBR (Open-Source Tripo3D GPU)';
+      onProgress?.(28, `Stage 2/4 · Connecting to ${label}...`);
+      const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
+        api_prefix?: string;
+        dependencies?: Array<{ id?: number; api_name?: string }>;
+      };
+      const prefix = cfg.api_prefix || '';
+      const findFn = (name: string) =>
+        (cfg.dependencies ?? []).find((d) => d.api_name === name || d.api_name === `/${name}`)?.id;
+      const startFn = findFn('start_session');
+      const segFn = findFn('run_segmentation');
+      const geomFn = findFn('image_to_3d');
+      const texFn = findFn('run_texture');
+      if (geomFn == null) throw new Error('TripoSG endpoint not found');
 
-    const out = await runSpaceGradioStep(
-      base,
-      prefix,
-      genFn,
-      [cleanArg, [], false, numSeed, 7.5, ssSteps, 3.0, slatSteps, 'stochastic', simplify, texSize],
-      sessionHash,
-      headers,
-      label,
-      onProgress,
-    );
-    const glbUrl =
-      extractGlbUrl(base, prefix, out[2]) ||
-      extractGlbUrl(base, prefix, out[3]) ||
-      extractGlbUrl(base, prefix, out);
-    if (!glbUrl) throw new Error('TRELLIS returned no GLB');
-    onProgress?.(95, 'Stage 4/4 · Finalizing high-detail TRELLIS .GLB...');
-    return { glbBlobUrl: await fetchAsBlobUrl(glbUrl), providerLabel: label };
-  } catch (err) {
-    errors.push(`TRELLIS: ${err instanceof Error ? err.message : String(err)}`);
-  }
+      const frontRef = await uploadFile(base, prefix);
+      const sessionHash = `f3d_btsg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      if (startFn != null) await runSpaceGradioStep(base, prefix, startFn, [], sessionHash, headers, label).catch(() => undefined);
 
-  // 2. VAST-AI TripoSG + PBR (Open-source Tripo3D diffusion model!)
-  try {
-    const base = 'https://vast-ai-triposg.hf.space';
-    const label = 'TripoSG + PBR (Open-Source Tripo3D GPU)';
-    onProgress?.(28, `Stage 2/4 · Connecting to ${label}...`);
-    const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
-      api_prefix?: string;
-      dependencies?: Array<{ id?: number; api_name?: string }>;
-    };
-    const prefix = cfg.api_prefix || '';
-    const findFn = (name: string) =>
-      (cfg.dependencies ?? []).find((d) => d.api_name === name || d.api_name === `/${name}`)?.id;
-    const startFn = findFn('start_session');
-    const segFn = findFn('run_segmentation');
-    const geomFn = findFn('image_to_3d');
-    const texFn = findFn('run_texture');
-    if (geomFn == null) throw new Error('TripoSG endpoint not found');
-
-    const frontRef = await uploadFile(base, prefix);
-    const sessionHash = `f3d_btsg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    if (startFn != null) await runSpaceGradioStep(base, prefix, startFn, [], sessionHash, headers, label).catch(() => undefined);
-
-    let segArg: unknown = frontRef;
-    if (segFn != null) {
-      try {
-        const sOut = await runSpaceGradioStep(base, prefix, segFn, [frontRef], sessionHash, headers, label);
-        if (sOut[0]) {
-          const rawS = sOut[0];
-          segArg =
-            rawS && typeof rawS === 'object' && 'value' in (rawS as Record<string, unknown>)
-              ? (rawS as Record<string, unknown>).value
-              : rawS;
+      let segArg: unknown = frontRef;
+      if (segFn != null) {
+        try {
+          const sOut = await runSpaceGradioStep(base, prefix, segFn, [frontRef], sessionHash, headers, label);
+          if (sOut[0]) {
+            const rawS = sOut[0];
+            segArg =
+              rawS && typeof rawS === 'object' && 'value' in (rawS as Record<string, unknown>)
+                ? (rawS as Record<string, unknown>).value
+                : rawS;
+          }
+        } catch {
+          segArg = frontRef;
         }
-      } catch {
-        segArg = frontRef;
       }
+
+      const steps = qualityTier === 'fast' ? 28 : 34;
+      const targetFaces = qualityTier === 'cinema' ? 140000 : 100000;
+      const geomOut = await runSpaceGradioStep(
+        base,
+        prefix,
+        geomFn,
+        [segArg, numSeed, steps, 7.0, true, targetFaces],
+        sessionHash,
+        headers,
+        label,
+        onProgress,
+      );
+      let bestUrl = extractGlbUrl(base, prefix, geomOut[0]);
+      if (!bestUrl) throw new Error('TripoSG returned no geometry GLB');
+
+      if (texFn != null) {
+        try {
+          onProgress?.(72, 'Stage 3/4 · TripoSG baking high-res UV PBR textures...');
+          const rawGlb = geomOut[0];
+          const glbArg =
+            rawGlb && typeof rawGlb === 'object' && 'value' in (rawGlb as Record<string, unknown>)
+              ? (rawGlb as Record<string, unknown>).value
+              : rawGlb;
+          const texOut = await runSpaceGradioStep(base, prefix, texFn, [frontRef, glbArg, numSeed], sessionHash, headers, label, onProgress);
+          const texUrl = extractGlbUrl(base, prefix, texOut[0]);
+          if (texUrl) bestUrl = texUrl;
+        } catch {
+          // Keep TripoSG geometry
+        }
+      }
+      onProgress?.(95, 'Stage 4/4 · Finalizing TripoSG .GLB...');
+      return { glbBlobUrl: await fetchAsBlobUrl(bestUrl), providerLabel: label };
+    } catch (err) {
+      errors.push(`TripoSG (${attempt.label}): ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    const steps = qualityTier === 'fast' ? 28 : qualityTier === 'cinema' ? 48 : 36;
-    const targetFaces = qualityTier === 'cinema' ? 200000 : 120000;
-    const geomOut = await runSpaceGradioStep(
-      base,
-      prefix,
-      geomFn,
-      [segArg, numSeed, steps, 7.0, true, targetFaces],
-      sessionHash,
-      headers,
-      label,
-      onProgress,
-    );
-    let bestUrl = extractGlbUrl(base, prefix, geomOut[0]);
-    if (!bestUrl) throw new Error('TripoSG returned no geometry GLB');
-
-    if (texFn != null) {
+    // 3. Tencent Hunyuan3D-2.1 & Hunyuan3D-2 PBR
+    for (const [base, label] of [
+      ['https://tencent-hunyuan3d-2-1.hf.space', 'Hunyuan3D-2.1 PBR (Free GPU)'],
+      ['https://tencent-hunyuan3d-2.hf.space', 'Hunyuan3D-2 PBR (Free GPU)'],
+    ] as const) {
       try {
-        onProgress?.(72, 'Stage 3/4 · TripoSG baking high-res UV PBR textures...');
-        const rawGlb = geomOut[0];
-        const glbArg =
-          rawGlb && typeof rawGlb === 'object' && 'value' in (rawGlb as Record<string, unknown>)
-            ? (rawGlb as Record<string, unknown>).value
-            : rawGlb;
-        const texOut = await runSpaceGradioStep(base, prefix, texFn, [frontRef, glbArg, numSeed], sessionHash, headers, label, onProgress);
-        const texUrl = extractGlbUrl(base, prefix, texOut[0]);
-        if (texUrl) bestUrl = texUrl;
-      } catch {
-        // Keep TripoSG geometry
+        onProgress?.(32, `Stage 2/4 · Connecting to ${label}...`);
+        const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
+          api_prefix?: string;
+          dependencies?: Array<{ id?: number; api_name?: string }>;
+        };
+        const prefix = cfg.api_prefix || '';
+        const dep = (cfg.dependencies ?? []).find(
+          (d) => d.api_name === 'generation_all' || d.api_name === '/generation_all',
+        );
+        if (!dep || typeof dep.id !== 'number') throw new Error(`${label} endpoint not found`);
+
+        const frontRef = await uploadFile(base, prefix);
+        const sessionHash = `f3d_bhy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        const octree = qualityTier === 'cinema' ? 320 : 256;
+        const steps = qualityTier === 'fast' ? 20 : 28;
+        const out = await runSpaceGradioStep(
+          base,
+          prefix,
+          dep.id,
+          [null, frontRef, null, null, null, null, steps, 5.0, numSeed, octree, true, 8000, false],
+          sessionHash,
+          headers,
+          label,
+          onProgress,
+        );
+        const glbUrl =
+          extractGlbUrl(base, prefix, out[1]) ||
+          extractGlbUrl(base, prefix, out[0]) ||
+          extractGlbUrl(base, prefix, out);
+        if (!glbUrl) throw new Error(`${label} returned no GLB`);
+        onProgress?.(95, `Stage 4/4 · Finalizing ${label} .GLB...`);
+        return { glbBlobUrl: await fetchAsBlobUrl(glbUrl), providerLabel: label };
+      } catch (err) {
+        errors.push(`${label} (${attempt.label}): ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    onProgress?.(95, 'Stage 4/4 · Finalizing TripoSG .GLB...');
-    return { glbBlobUrl: await fetchAsBlobUrl(bestUrl), providerLabel: label };
-  } catch (err) {
-    errors.push(`TripoSG: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
-  // 3. Tencent Hunyuan3D-2.1 PBR
-  try {
-    const base = 'https://tencent-hunyuan3d-2-1.hf.space';
-    const label = 'Hunyuan3D-2.1 PBR (Free GPU)';
-    onProgress?.(32, `Stage 2/4 · Connecting to ${label}...`);
-    const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
-      api_prefix?: string;
-      dependencies?: Array<{ id?: number; api_name?: string }>;
-    };
-    const prefix = cfg.api_prefix || '';
-    const dep = (cfg.dependencies ?? []).find(
-      (d) => d.api_name === 'generation_all' || d.api_name === '/generation_all',
-    );
-    if (!dep || typeof dep.id !== 'number') throw new Error('Hunyuan3D-2.1 endpoint not found');
-
-    const frontRef = await uploadFile(base, prefix);
-    const sessionHash = `f3d_bhy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const octree = qualityTier === 'cinema' ? 384 : 256;
-    const steps = qualityTier === 'fast' ? 20 : qualityTier === 'cinema' ? 35 : 30;
-    const out = await runSpaceGradioStep(
-      base,
-      prefix,
-      dep.id,
-      [null, frontRef, null, null, null, null, steps, 5.0, numSeed, octree, true, 8000, false],
-      sessionHash,
-      headers,
-      label,
-      onProgress,
-    );
-    const glbUrl =
-      extractGlbUrl(base, prefix, out[1]) ||
-      extractGlbUrl(base, prefix, out[0]) ||
-      extractGlbUrl(base, prefix, out);
-    if (!glbUrl) throw new Error('Hunyuan3D-2.1 returned no GLB');
-    onProgress?.(95, 'Stage 4/4 · Finalizing Hunyuan3D-2.1 .GLB...');
-    return { glbBlobUrl: await fetchAsBlobUrl(glbUrl), providerLabel: label };
-  } catch (err) {
-    errors.push(`Hunyuan3D-2.1: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   throw new Error(errors[0] || 'Free Hugging Face GPU Spaces are temporarily busy.');

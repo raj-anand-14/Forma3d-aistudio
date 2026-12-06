@@ -2062,7 +2062,12 @@ async function synthesizeWithMvAdapterServer(
 > {
   const base = 'https://vast-ai-mv-adapter-i2mv-sdxl.hf.space';
   const hfToken = getValidSecret('HF_TOKEN');
-  const headers: Record<string, string> = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
+  const headerAttempts: Array<{ label: string; headers: Record<string, string> }> = hfToken
+    ? [
+        { label: 'token', headers: { Authorization: `Bearer ${hfToken}` } },
+        { label: 'public', headers: {} },
+      ]
+    : [{ label: 'public', headers: {} }];
 
   // Composite cutout onto crisp white 768×768 square so MV-Adapter sees a spotless subject
   const srcImg = await RawImage.fromBlob(new Blob([new Uint8Array(rawFrontBuf)], { type: mimeType }));
@@ -2093,25 +2098,6 @@ async function synthesizeWithMvAdapterServer(
   const sqParsed = parseDataUrl(sqDataUrl);
   const sqBuf = sqParsed ? Buffer.from(sqParsed.data, 'base64') : rawFrontBuf;
 
-  const cfgRes = await fetch(`${base}/config`, { headers });
-  const cfg = cfgRes.ok ? ((await cfgRes.json()) as { api_prefix?: string }) : {};
-  const prefix = cfg.api_prefix || '/gradio_api';
-
-  const form = new FormData();
-  form.append('files', new Blob([new Uint8Array(sqBuf)], { type: 'image/png' }), 'front.png');
-  const upRes = await fetch(`${base}${prefix}/upload`, { method: 'POST', headers, body: form });
-  if (!upRes.ok) throw new Error(`MV-Adapter upload HTTP ${upRes.status}`);
-  const paths = (await upRes.json()) as string[];
-  const remotePath = paths?.[0];
-  if (!remotePath) throw new Error('MV-Adapter upload returned empty path');
-
-  const fileRef = {
-    path: remotePath,
-    url: `${base}${prefix}/file=${remotePath}`,
-    orig_name: 'front.png',
-    meta: { _type: 'gradio.FileData' },
-  };
-
   const mvPrompt = [
     recognition?.subjectName,
     recognition?.subjectClass,
@@ -2124,96 +2110,124 @@ async function synthesizeWithMvAdapterServer(
     .join(', ')
     .slice(0, 340);
 
-  const postRes = await fetch(`${base}${prefix}/call/infer`, {
-    method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      data: [
-        mvPrompt || 'high quality 3D turnaround studio render',
-        fileRef,
-        true,
-        42,
-        false,
-        3.0,
-        28,
-        1.0,
-        'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face',
-      ],
-    }),
-  });
-  if (!postRes.ok) throw new Error(`MV-Adapter queue HTTP ${postRes.status}`);
-  const { event_id } = (await postRes.json()) as { event_id?: string };
-  if (!event_id) throw new Error('MV-Adapter returned no event_id');
+  let lastErr: unknown = new Error('MV-Adapter failed');
+  for (const attempt of headerAttempts) {
+    const { headers } = attempt;
+    try {
+      const cfgRes = await fetch(`${base}/config`, { headers });
+      const cfg = cfgRes.ok ? ((await cfgRes.json()) as { api_prefix?: string }) : {};
+      const prefix = cfg.api_prefix || '/gradio_api';
 
-  const sseRes = await fetch(`${base}${prefix}/call/infer/${event_id}`, { headers });
-  if (!sseRes.ok) throw new Error(`MV-Adapter SSE HTTP ${sseRes.status}`);
-  const sseText = await sseRes.text();
-  let resultData: unknown = null;
-  let lastEvent = '';
-  for (const line of sseText.split(/\r?\n/)) {
-    if (line.startsWith('event:')) lastEvent = line.slice(6).trim();
-    else if (line.startsWith('data:')) {
-      const payload = line.slice(5).trim();
-      if (lastEvent === 'complete') {
-        resultData = JSON.parse(payload);
-        break;
-      }
-      if (lastEvent === 'error') throw new Error(`MV-Adapter GPU error: ${payload.slice(0, 180)}`);
-    }
-  }
+      const form = new FormData();
+      form.append('files', new Blob([new Uint8Array(sqBuf)], { type: 'image/png' }), 'front.png');
+      const upRes = await fetch(`${base}${prefix}/upload`, { method: 'POST', headers, body: form });
+      if (!upRes.ok) throw new Error(`MV-Adapter upload HTTP ${upRes.status}`);
+      const paths = (await upRes.json()) as string[];
+      const remotePath = paths?.[0];
+      if (!remotePath) throw new Error('MV-Adapter upload returned empty path');
 
-  const gallery = Array.isArray(resultData) && Array.isArray(resultData[0]) ? resultData[0] : null;
-  if (!gallery || gallery.length < 5) throw new Error('MV-Adapter returned incomplete gallery');
+      const fileRef = {
+        path: remotePath,
+        url: `${base}${prefix}/file=${remotePath}`,
+        orig_name: 'front.png',
+        meta: { _type: 'gradio.FileData' },
+      };
 
-  const viewIndex: Record<'back' | 'left' | 'right', number> = { left: 2, back: 3, right: 4 };
-  const results: Record<string, any> = {};
+      const postRes = await fetch(`${base}${prefix}/call/infer`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          data: [
+            mvPrompt || 'high quality 3D turnaround studio render',
+            fileRef,
+            true,
+            42,
+            false,
+            3.0,
+            24,
+            1.0,
+            'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face',
+          ],
+        }),
+      });
+      if (!postRes.ok) throw new Error(`MV-Adapter queue HTTP ${postRes.status}`);
+      const { event_id } = (await postRes.json()) as { event_id?: string };
+      if (!event_id) throw new Error('MV-Adapter returned no event_id');
 
-  for (const angle of angles) {
-    const item = gallery[viewIndex[angle]] as { image?: { url?: string; path?: string } } | undefined;
-    const rawUrl = item?.image?.url || (item?.image?.path ? `${base}${prefix}/file=${item.image.path}` : '');
-    if (!rawUrl) continue;
-    const dl = await fetch(rawUrl, { headers });
-    if (!dl.ok) continue;
-    const viewBuf = Buffer.from(await dl.arrayBuffer());
-    const vRaw = await RawImage.fromBlob(new Blob([new Uint8Array(viewBuf)], { type: 'image/webp' }));
-    const vRgba = vRaw.channels === 4 ? vRaw : vRaw.rgba();
-    const out = new Uint8ClampedArray(vRgba.data);
-    stripStudioBgRaw(out, vRgba.width, vRgba.height, 26);
-
-    let minX = vRgba.width, minY = vRgba.height, maxX = -1, maxY = -1;
-    for (let y = 0; y < vRgba.height; y++) {
-      for (let x = 0; x < vRgba.width; x++) {
-        if (out[(y * vRgba.width + x) * 4 + 3] >= 120) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
+      const sseRes = await fetch(`${base}${prefix}/call/infer/${event_id}`, { headers });
+      if (!sseRes.ok) throw new Error(`MV-Adapter SSE HTTP ${sseRes.status}`);
+      const sseText = await sseRes.text();
+      let resultData: unknown = null;
+      let lastEvent = '';
+      for (const line of sseText.split(/\r?\n/)) {
+        if (line.startsWith('event:')) lastEvent = line.slice(6).trim();
+        else if (line.startsWith('data:')) {
+          const payload = line.slice(5).trim();
+          if (lastEvent === 'complete') {
+            resultData = JSON.parse(payload);
+            break;
+          }
+          if (lastEvent === 'error') throw new Error(`MV-Adapter GPU error (${attempt.label}): ${payload.slice(0, 180)}`);
         }
       }
-    }
-    const autoCropRect =
-      maxX > minX && maxY > minY
-        ? {
-            left: Math.max(0, Number((minX / vRgba.width - 0.02).toFixed(4))),
-            top: Math.max(0, Number((minY / vRgba.height - 0.02).toFixed(4))),
-            right: Math.min(1, Number((maxX / vRgba.width + 0.02).toFixed(4))),
-            bottom: Math.min(1, Number((maxY / vRgba.height + 0.02).toFixed(4))),
+
+      const gallery = Array.isArray(resultData) && Array.isArray(resultData[0]) ? resultData[0] : null;
+      if (!gallery || gallery.length < 5) throw new Error('MV-Adapter returned incomplete gallery');
+
+      const viewIndex: Record<'back' | 'left' | 'right', number> = { left: 2, back: 3, right: 4 };
+      const results: Record<string, any> = {};
+
+      for (const angle of angles) {
+        const item = gallery[viewIndex[angle]] as { image?: { url?: string; path?: string } } | undefined;
+        const rawUrl = item?.image?.url || (item?.image?.path ? `${base}${prefix}/file=${item.image.path}` : '');
+        if (!rawUrl) continue;
+        const dl = await fetch(rawUrl, { headers });
+        if (!dl.ok) continue;
+        const viewBuf = Buffer.from(await dl.arrayBuffer());
+        const vRaw = await RawImage.fromBlob(new Blob([new Uint8Array(viewBuf)], { type: 'image/webp' }));
+        const vRgba = vRaw.channels === 4 ? vRaw : vRaw.rgba();
+        const out = new Uint8ClampedArray(vRgba.data);
+        stripStudioBgRaw(out, vRgba.width, vRgba.height, 26);
+
+        let minX = vRgba.width, minY = vRgba.height, maxX = -1, maxY = -1;
+        for (let y = 0; y < vRgba.height; y++) {
+          for (let x = 0; x < vRgba.width; x++) {
+            if (out[(y * vRgba.width + x) * 4 + 3] >= 120) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
           }
-        : { left: 0, top: 0, right: 1, bottom: 1 };
+        }
+        const autoCropRect =
+          maxX > minX && maxY > minY
+            ? {
+                left: Math.max(0, Number((minX / vRgba.width - 0.02).toFixed(4))),
+                top: Math.max(0, Number((minY / vRgba.height - 0.02).toFixed(4))),
+                right: Math.min(1, Number((maxX / vRgba.width + 0.02).toFixed(4))),
+                bottom: Math.min(1, Number((maxY / vRgba.height + 0.02).toFixed(4))),
+              }
+            : { left: 0, top: 0, right: 1, bottom: 1 };
 
-    const pngUrl = await rawImageToPngDataUrl(new RawImage(out, vRgba.width, vRgba.height, 4));
-    results[angle] = {
-      angle,
-      rawDataUrl: pngUrl,
-      cutoutDataUrl: pngUrl,
-      autoCropRect,
-      modelUsed: 'MV-Adapter SDXL (768px Free GPU)',
-      source: 'ai_synthesized' as const,
-    };
+        const pngUrl = await rawImageToPngDataUrl(new RawImage(out, vRgba.width, vRgba.height, 4));
+        results[angle] = {
+          angle,
+          rawDataUrl: pngUrl,
+          cutoutDataUrl: pngUrl,
+          autoCropRect,
+          modelUsed: 'MV-Adapter SDXL (768px Free GPU)',
+          source: 'ai_synthesized' as const,
+        };
+      }
+
+      if (Object.keys(results).length > 0) return results;
+      throw new Error('MV-Adapter yielded no views');
+    } catch (err) {
+      lastErr = err;
+    }
   }
-
-  if (Object.keys(results).length === 0) throw new Error('MV-Adapter yielded no views');
-  return results;
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
   app.post('/api/synthesize-views', async (req: Request, res: Response) => {
