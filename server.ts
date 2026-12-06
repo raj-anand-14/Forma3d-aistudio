@@ -36,10 +36,11 @@ function maskSecret(val: string): string {
 function getVisionModelChain(): string[] {
   const candidates = [
     process.env.GEMINI_MODEL?.trim(),
-    'gemini-2.5-flash',
+    'gemini-3.5-flash-lite',
     process.env.GEMINI_FALLBACK_MODEL?.trim(),
+    'gemini-3.5-flash',
     'gemini-3.1-flash-lite',
-    'gemini-2.5-flash-lite',
+    'gemini-flash-latest',
   ].filter((m): m is string => Boolean(m));
   return Array.from(new Set(candidates));
 }
@@ -52,14 +53,16 @@ function getImageSynthModelChain(qualityTier: string): string[] {
           'gemini-3-pro-image',
           process.env.GEMINI_IMAGE_MODEL?.trim(),
           'gemini-3.1-flash-image',
-          'gemini-2.5-flash-image',
+          'gemini-nano-banana-2.1',
           'gemini-3.1-flash-lite-image',
+          'gemini-2.5-flash-image',
         ]
       : [
           process.env.GEMINI_IMAGE_MODEL?.trim(),
           'gemini-3.1-flash-image',
-          'gemini-2.5-flash-image',
           'gemini-3.1-flash-lite-image',
+          'gemini-nano-banana-2.1',
+          'gemini-2.5-flash-image',
         ];
   return Array.from(new Set(candidates.filter((m): m is string => Boolean(m))));
 }
@@ -181,6 +184,8 @@ function parseUpstreamError(err: unknown): { status: number; message: string; is
     /\b503\b|UNAVAILABLE|high demand|overloaded|try again later/i.test(raw);
   const isRateLimited =
     extractedCode === 429 || /\b429\b|RESOURCE_EXHAUSTED/i.test(raw);
+  const isNotFound =
+    extractedCode === 404 || /\b404\b|NOT_FOUND|no longer available/i.test(raw);
   const isForbidden =
     extractedCode === 403 || /\b403\b|PERMISSION_DENIED/i.test(raw);
   const isBadRequest =
@@ -190,11 +195,13 @@ function parseUpstreamError(err: unknown): { status: number; message: string; is
     ? 503
     : isRateLimited
       ? 429
-      : isForbidden
-        ? 403
-        : isBadRequest
-          ? 400
-          : 500;
+      : isNotFound
+        ? 404
+        : isForbidden
+          ? 403
+          : isBadRequest
+            ? 400
+            : 500;
 
   const isSpendCap =
     /spending cap|spend cap|billing|quota exceeded|insufficient|exceeded its monthly/i.test(raw);
@@ -254,7 +261,7 @@ async function generateWithFallback(
         info.isTransient ||
         info.status === 404 ||
         info.status === 429 ||
-        /not found|not supported|unknown model|thinking/i.test(rawMsg);
+        /not found|NOT_FOUND|no longer available|not supported|unknown model|thinking/i.test(rawMsg);
       if (!canFallback) {
         throw err;
       }
