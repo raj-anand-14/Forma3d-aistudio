@@ -148,18 +148,24 @@ function rgbToHex(r: number, g: number, b: number): string {
 }
 
 /**
- * Removes solid white studio backdrop from a generated tile (e.g. Zero123++ output)
- * using border-connected flood-fill so interior white highlights & clothes stay 100% solid.
+ * Removes solid studio backdrop (white from Zero123++ or uniform neutral-gray #7F7F7F from MV-Adapter)
+ * using border-connected flood-fill + anti-halo edge defringing so interior clothing & highlights stay 100% solid.
  */
-function stripWhiteStudioBg(rgba: Uint8ClampedArray, w: number, h: number): void {
+function stripWhiteStudioBg(rgba: Uint8ClampedArray, w: number, h: number, colorTol = 44): void {
   const total = w * h;
   const isBg = new Uint8Array(total);
   const queue = new Int32Array(total);
   let qh = 0;
   let qt = 0;
 
-  // Estimate border background tone from the 4 corners
-  const corners = [0, w - 1, (h - 1) * w, h * w - 1];
+  // Estimate border background tone from the 4 corners (inset 2px to avoid single-pixel border noise)
+  const inset = Math.min(2, Math.floor(Math.min(w, h) / 4));
+  const corners = [
+    inset * w + inset,
+    inset * w + (w - 1 - inset),
+    (h - 1 - inset) * w + inset,
+    (h - 1 - inset) * w + (w - 1 - inset),
+  ];
   let br = 0, bg = 0, bb = 0;
   for (const ci of corners) {
     br += rgba[ci * 4];
@@ -176,7 +182,7 @@ function stripWhiteStudioBg(rgba: Uint8ClampedArray, w: number, h: number): void
     const db = rgba[p + 2] - bb;
     const dist = Math.sqrt(dr * dr + dg * dg + db * db);
     const sat = Math.max(rgba[p], rgba[p + 1], rgba[p + 2]) - Math.min(rgba[p], rgba[p + 1], rgba[p + 2]);
-    return dist < 44 && sat < 28;
+    return dist < colorTol && sat < 26;
   };
 
   const push = (x: number, y: number) => {
@@ -206,6 +212,23 @@ function stripWhiteStudioBg(rgba: Uint8ClampedArray, w: number, h: number): void
 
   for (let i = 0; i < total; i++) {
     if (isBg[i]) rgba[i * 4 + 3] = 0;
+  }
+
+  // 1px anti-halo edge feathering along pixels touching removed studio background
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (isBg[idx]) continue;
+      const touchesBg =
+        isBg[idx - 1] || isBg[idx + 1] || isBg[idx - w] || isBg[idx + w];
+      if (!touchesBg) continue;
+      const p = idx * 4;
+      const dist = Math.hypot(rgba[p] - br, rgba[p + 1] - bg, rgba[p + 2] - bb);
+      if (dist < colorTol * 1.45) {
+        const keep = Math.max(0.15, Math.min(1, (dist - colorTol * 0.55) / (colorTol * 0.9)));
+        rgba[p + 3] = Math.round(rgba[p + 3] * keep);
+      }
+    }
   }
 }
 
@@ -897,6 +920,170 @@ async function runSpaceGradioStep(
     }
   }
   throw new Error(`${label} stream ended before completing`);
+}
+
+/**
+ * Composites a transparent cutout cleanly onto a centered 768×768 white studio square
+ * for neural multi-view generators like VAST-AI/MV-Adapter-I2MV-SDXL.
+ */
+async function prepareWhiteSquareForMultiView(cutoutDataUrl: string, size = 768): Promise<Blob> {
+  const img = await loadImageElement(cutoutDataUrl);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, size, size);
+  const pad = Math.round(size * 0.06);
+  const avail = size - pad * 2;
+  const scale = Math.min(avail / Math.max(1, img.width), avail / Math.max(1, img.height));
+  const dw = Math.max(1, Math.round(img.width * scale));
+  const dh = Math.max(1, Math.round(img.height * scale));
+  ctx.drawImage(img, Math.round((size - dw) / 2), Math.round((size - dh) / 2), dw, dh);
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Failed to encode PNG blob'))), 'image/png');
+  });
+}
+
+/**
+ * Generates high-resolution 768×768 coherent 360° turnaround views (Back 180°, Left 90°, Right -90°)
+ * using VAST-AI/MV-Adapter-I2MV-SDXL (from the creators of Tripo3D — 100% free Hugging Face GPU, CORS-enabled!).
+ * Keeps single characters, multi-character duos, outfits, and poses intact without Zero123++ splitting artifacts.
+ */
+export async function runBrowserMvAdapterMultiView(
+  cutoutDataUrl: string,
+  angles: Array<'back' | 'left' | 'right'>,
+  recognition?: ImageRecognitionResult | null,
+  userPrompt = '',
+  seed = 42,
+): Promise<{
+  views: Partial<Record<'back' | 'left' | 'right', string>>;
+  source: 'ai_synthesized';
+  modelUsed: string;
+}> {
+  const base = 'https://vast-ai-mv-adapter-i2mv-sdxl.hf.space';
+  const hfToken = getBrowserHfToken();
+  const headers: Record<string, string> = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
+
+  const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
+    api_prefix?: string;
+  };
+  const prefix = cfg.api_prefix || '/gradio_api';
+
+  const squareBlob = await prepareWhiteSquareForMultiView(cutoutDataUrl, 768);
+  const form = new FormData();
+  form.append('files', squareBlob, 'front.png');
+  const upRes = await fetch(`${base}${prefix}/upload`, { method: 'POST', headers, body: form });
+  if (!upRes.ok) throw new Error(`MV-Adapter upload failed (${upRes.status})`);
+  const paths = (await upRes.json()) as string[];
+  const remotePath = paths?.[0];
+  if (!remotePath) throw new Error('MV-Adapter upload returned empty path');
+
+  const fileRef: GradioFileRef = {
+    path: remotePath,
+    url: `${base}${prefix}/file=${remotePath}`,
+    orig_name: 'front.png',
+    meta: { _type: 'gradio.FileData' },
+  };
+
+  const mvPrompt = [
+    recognition?.subjectName,
+    recognition?.subjectClass,
+    (recognition?.materialPalette ?? []).slice(0, 4).join(', '),
+    recognition?.backViewDescription,
+    userPrompt.trim(),
+    'consistent 3D character turnaround, matching outfits and pose, crisp studio lighting, high quality',
+  ]
+    .filter((s) => typeof s === 'string' && s.trim().length > 0)
+    .join(', ')
+    .slice(0, 340);
+
+  const postRes = await fetch(`${base}${prefix}/call/infer`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      data: [
+        mvPrompt || 'high quality 3D turnaround studio render',
+        fileRef,
+        true,
+        Number.isFinite(seed) ? seed : 42,
+        false,
+        3.0,
+        28,
+        1.0,
+        'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face',
+      ],
+    }),
+  });
+  if (!postRes.ok) throw new Error(`MV-Adapter queue failed (${postRes.status})`);
+  const { event_id } = (await postRes.json()) as { event_id?: string };
+  if (!event_id) throw new Error('MV-Adapter returned no event_id');
+
+  const sseRes = await fetch(`${base}${prefix}/call/infer/${event_id}`, { headers });
+  if (!sseRes.ok) throw new Error(`MV-Adapter stream failed (${sseRes.status})`);
+  const sseText = await sseRes.text();
+  let resultData: unknown = null;
+  let lastEvent = '';
+  for (const line of sseText.split(/\r?\n/)) {
+    if (line.startsWith('event:')) {
+      lastEvent = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      const payload = line.slice(5).trim();
+      if (lastEvent === 'complete') {
+        resultData = JSON.parse(payload);
+        break;
+      }
+      if (lastEvent === 'error') {
+        throw new Error(`MV-Adapter GPU error: ${payload.slice(0, 180)}`);
+      }
+    }
+  }
+
+  const gallery = Array.isArray(resultData) && Array.isArray(resultData[0]) ? resultData[0] : null;
+  if (!gallery || gallery.length < 5) {
+    throw new Error('MV-Adapter returned incomplete multi-view gallery');
+  }
+
+  // MV-Adapter-I2MV-SDXL 6-view azimuth layout: [0=0° Front, 1=45°, 2=90° Left, 3=180° Back, 4=270° Right, 5=315°]
+  const viewIndex: Record<'back' | 'left' | 'right', number> = {
+    left: 2,
+    back: 3,
+    right: 4,
+  };
+
+  const views: Partial<Record<'back' | 'left' | 'right', string>> = {};
+  for (const angle of angles) {
+    const item = gallery[viewIndex[angle]] as { image?: { url?: string; path?: string } } | undefined;
+    const rawUrl = item?.image?.url || (item?.image?.path ? `${base}${prefix}/file=${item.image.path}` : '');
+    if (!rawUrl) continue;
+    const imgBlob = await fetch(rawUrl, { headers }).then((r) => r.blob());
+    const objUrl = URL.createObjectURL(imgBlob);
+    try {
+      const vImg = await loadImageElement(objUrl);
+      const tc = document.createElement('canvas');
+      tc.width = vImg.width;
+      tc.height = vImg.height;
+      const tctx = tc.getContext('2d', { willReadFrequently: true })!;
+      tctx.drawImage(vImg, 0, 0);
+      const idata = tctx.getImageData(0, 0, vImg.width, vImg.height);
+      // MV-Adapter renders on flat neutral gray (#7F7F7F) — tight 26 tolerance keeps silver/dark clothes 100% solid
+      stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 26);
+      tctx.putImageData(idata, 0, 0);
+      views[angle] = tc.toDataURL('image/png');
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  if (Object.keys(views).length === 0) {
+    throw new Error('MV-Adapter returned no usable turnaround images');
+  }
+
+  return {
+    views,
+    source: 'ai_synthesized',
+    modelUsed: 'MV-Adapter SDXL (768px Free GPU)',
+  };
 }
 
 /**

@@ -1964,6 +1964,258 @@ async function startServer() {
     }
   });
 
+/**
+ * Strips solid neutral-gray (#7F7F7F) or white studio background from an MV-Adapter view
+ * using border-connected BFS flood-fill + 1px anti-halo feathering (preserving dark clothes & inner highlights).
+ */
+function stripStudioBgRaw(rgba: Uint8ClampedArray, w: number, h: number, colorTol = 26): void {
+  const total = w * h;
+  const isBg = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let qh = 0;
+  let qt = 0;
+  const inset = Math.min(2, Math.floor(Math.min(w, h) / 4));
+  const corners = [
+    inset * w + inset,
+    inset * w + (w - 1 - inset),
+    (h - 1 - inset) * w + inset,
+    (h - 1 - inset) * w + (w - 1 - inset),
+  ];
+  let br = 0, bg = 0, bb = 0;
+  for (const ci of corners) {
+    br += rgba[ci * 4];
+    bg += rgba[ci * 4 + 1];
+    bb += rgba[ci * 4 + 2];
+  }
+  br /= 4; bg /= 4; bb /= 4;
+
+  const isNearBg = (idx: number) => {
+    const p = idx * 4;
+    if (rgba[p + 3] < 40) return true;
+    const dist = Math.hypot(rgba[p] - br, rgba[p + 1] - bg, rgba[p + 2] - bb);
+    const sat = Math.max(rgba[p], rgba[p + 1], rgba[p + 2]) - Math.min(rgba[p], rgba[p + 1], rgba[p + 2]);
+    return dist < colorTol && sat < 26;
+  };
+  const push = (x: number, y: number) => {
+    const idx = y * w + x;
+    if (isBg[idx] || !isNearBg(idx)) return;
+    isBg[idx] = 1;
+    queue[qt++] = idx;
+  };
+  for (let x = 0; x < w; x++) {
+    push(x, 0);
+    push(x, h - 1);
+  }
+  for (let y = 0; y < h; y++) {
+    push(0, y);
+    push(w - 1, y);
+  }
+  while (qh < qt) {
+    const idx = queue[qh++];
+    const x = idx % w;
+    const y = (idx - x) / w;
+    if (x > 0) push(x - 1, y);
+    if (x + 1 < w) push(x + 1, y);
+    if (y > 0) push(x, y - 1);
+    if (y + 1 < h) push(x, y + 1);
+  }
+  for (let i = 0; i < total; i++) {
+    if (isBg[i]) rgba[i * 4 + 3] = 0;
+  }
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (isBg[idx]) continue;
+      if (!(isBg[idx - 1] || isBg[idx + 1] || isBg[idx - w] || isBg[idx + w])) continue;
+      const p = idx * 4;
+      const dist = Math.hypot(rgba[p] - br, rgba[p + 1] - bg, rgba[p + 2] - bb);
+      if (dist < colorTol * 1.45) {
+        const keep = Math.max(0.15, Math.min(1, (dist - colorTol * 0.55) / (colorTol * 0.9)));
+        rgba[p + 3] = Math.round(rgba[p + 3] * keep);
+      }
+    }
+  }
+}
+
+/**
+ * Free 768×768 coherent 6-view SDXL turnaround generator via VAST-AI/MV-Adapter-I2MV-SDXL
+ * (from the creators of Tripo3D — works free with or without HF_TOKEN!).
+ */
+async function synthesizeWithMvAdapterServer(
+  rawFrontBuf: Buffer,
+  mimeType: string,
+  angles: Array<'back' | 'left' | 'right'>,
+  recognition?: Record<string, any> | null,
+  userPrompt = '',
+): Promise<
+  Record<
+    string,
+    {
+      angle: 'back' | 'left' | 'right';
+      rawDataUrl: string;
+      cutoutDataUrl: string;
+      autoCropRect: { left: number; top: number; right: number; bottom: number };
+      modelUsed: string;
+      source: 'ai_synthesized';
+    }
+  >
+> {
+  const base = 'https://vast-ai-mv-adapter-i2mv-sdxl.hf.space';
+  const hfToken = getValidSecret('HF_TOKEN');
+  const headers: Record<string, string> = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
+
+  // Composite cutout onto crisp white 768×768 square so MV-Adapter sees a spotless subject
+  const srcImg = await RawImage.fromBlob(new Blob([new Uint8Array(rawFrontBuf)], { type: mimeType }));
+  const rgbaIn = srcImg.channels === 4 ? srcImg : srcImg.rgba();
+  const S = 768;
+  const pad = Math.round(S * 0.06);
+  const avail = S - pad * 2;
+  const scale = Math.min(avail / Math.max(1, rgbaIn.width), avail / Math.max(1, rgbaIn.height));
+  const dw = Math.max(1, Math.round(rgbaIn.width * scale));
+  const dh = Math.max(1, Math.round(rgbaIn.height * scale));
+  const resized = await rgbaIn.resize(dw, dh);
+  const sq = new Uint8ClampedArray(S * S * 4);
+  sq.fill(255);
+  const ox = Math.round((S - dw) / 2);
+  const oy = Math.round((S - dh) / 2);
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const si = (y * dw + x) * 4;
+      const a = resized.data[si + 3] / 255;
+      const di = ((oy + y) * S + (ox + x)) * 4;
+      sq[di] = Math.round(resized.data[si] * a + 255 * (1 - a));
+      sq[di + 1] = Math.round(resized.data[si + 1] * a + 255 * (1 - a));
+      sq[di + 2] = Math.round(resized.data[si + 2] * a + 255 * (1 - a));
+      sq[di + 3] = 255;
+    }
+  }
+  const sqDataUrl = await rawImageToPngDataUrl(new RawImage(sq, S, S, 4));
+  const sqParsed = parseDataUrl(sqDataUrl);
+  const sqBuf = sqParsed ? Buffer.from(sqParsed.data, 'base64') : rawFrontBuf;
+
+  const cfgRes = await fetch(`${base}/config`, { headers });
+  const cfg = cfgRes.ok ? ((await cfgRes.json()) as { api_prefix?: string }) : {};
+  const prefix = cfg.api_prefix || '/gradio_api';
+
+  const form = new FormData();
+  form.append('files', new Blob([new Uint8Array(sqBuf)], { type: 'image/png' }), 'front.png');
+  const upRes = await fetch(`${base}${prefix}/upload`, { method: 'POST', headers, body: form });
+  if (!upRes.ok) throw new Error(`MV-Adapter upload HTTP ${upRes.status}`);
+  const paths = (await upRes.json()) as string[];
+  const remotePath = paths?.[0];
+  if (!remotePath) throw new Error('MV-Adapter upload returned empty path');
+
+  const fileRef = {
+    path: remotePath,
+    url: `${base}${prefix}/file=${remotePath}`,
+    orig_name: 'front.png',
+    meta: { _type: 'gradio.FileData' },
+  };
+
+  const mvPrompt = [
+    recognition?.subjectName,
+    recognition?.subjectClass,
+    Array.isArray(recognition?.materialPalette) ? recognition.materialPalette.slice(0, 4).join(', ') : '',
+    recognition?.backViewDescription,
+    String(userPrompt || '').trim(),
+    'consistent 3D character turnaround, matching outfits and pose, crisp studio lighting, high quality',
+  ]
+    .filter((s) => typeof s === 'string' && s.trim().length > 0)
+    .join(', ')
+    .slice(0, 340);
+
+  const postRes = await fetch(`${base}${prefix}/call/infer`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      data: [
+        mvPrompt || 'high quality 3D turnaround studio render',
+        fileRef,
+        true,
+        42,
+        false,
+        3.0,
+        28,
+        1.0,
+        'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face',
+      ],
+    }),
+  });
+  if (!postRes.ok) throw new Error(`MV-Adapter queue HTTP ${postRes.status}`);
+  const { event_id } = (await postRes.json()) as { event_id?: string };
+  if (!event_id) throw new Error('MV-Adapter returned no event_id');
+
+  const sseRes = await fetch(`${base}${prefix}/call/infer/${event_id}`, { headers });
+  if (!sseRes.ok) throw new Error(`MV-Adapter SSE HTTP ${sseRes.status}`);
+  const sseText = await sseRes.text();
+  let resultData: unknown = null;
+  let lastEvent = '';
+  for (const line of sseText.split(/\r?\n/)) {
+    if (line.startsWith('event:')) lastEvent = line.slice(6).trim();
+    else if (line.startsWith('data:')) {
+      const payload = line.slice(5).trim();
+      if (lastEvent === 'complete') {
+        resultData = JSON.parse(payload);
+        break;
+      }
+      if (lastEvent === 'error') throw new Error(`MV-Adapter GPU error: ${payload.slice(0, 180)}`);
+    }
+  }
+
+  const gallery = Array.isArray(resultData) && Array.isArray(resultData[0]) ? resultData[0] : null;
+  if (!gallery || gallery.length < 5) throw new Error('MV-Adapter returned incomplete gallery');
+
+  const viewIndex: Record<'back' | 'left' | 'right', number> = { left: 2, back: 3, right: 4 };
+  const results: Record<string, any> = {};
+
+  for (const angle of angles) {
+    const item = gallery[viewIndex[angle]] as { image?: { url?: string; path?: string } } | undefined;
+    const rawUrl = item?.image?.url || (item?.image?.path ? `${base}${prefix}/file=${item.image.path}` : '');
+    if (!rawUrl) continue;
+    const dl = await fetch(rawUrl, { headers });
+    if (!dl.ok) continue;
+    const viewBuf = Buffer.from(await dl.arrayBuffer());
+    const vRaw = await RawImage.fromBlob(new Blob([new Uint8Array(viewBuf)], { type: 'image/webp' }));
+    const vRgba = vRaw.channels === 4 ? vRaw : vRaw.rgba();
+    const out = new Uint8ClampedArray(vRgba.data);
+    stripStudioBgRaw(out, vRgba.width, vRgba.height, 26);
+
+    let minX = vRgba.width, minY = vRgba.height, maxX = -1, maxY = -1;
+    for (let y = 0; y < vRgba.height; y++) {
+      for (let x = 0; x < vRgba.width; x++) {
+        if (out[(y * vRgba.width + x) * 4 + 3] >= 120) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    const autoCropRect =
+      maxX > minX && maxY > minY
+        ? {
+            left: Math.max(0, Number((minX / vRgba.width - 0.02).toFixed(4))),
+            top: Math.max(0, Number((minY / vRgba.height - 0.02).toFixed(4))),
+            right: Math.min(1, Number((maxX / vRgba.width + 0.02).toFixed(4))),
+            bottom: Math.min(1, Number((maxY / vRgba.height + 0.02).toFixed(4))),
+          }
+        : { left: 0, top: 0, right: 1, bottom: 1 };
+
+    const pngUrl = await rawImageToPngDataUrl(new RawImage(out, vRgba.width, vRgba.height, 4));
+    results[angle] = {
+      angle,
+      rawDataUrl: pngUrl,
+      cutoutDataUrl: pngUrl,
+      autoCropRect,
+      modelUsed: 'MV-Adapter SDXL (768px Free GPU)',
+      source: 'ai_synthesized' as const,
+    };
+  }
+
+  if (Object.keys(results).length === 0) throw new Error('MV-Adapter yielded no views');
+  return results;
+}
+
   app.post('/api/synthesize-views', async (req: Request, res: Response) => {
     try {
       const {
@@ -2007,8 +2259,28 @@ async function startServer() {
 
       const rawFrontBuf = Buffer.from(parsed.data, 'base64');
 
-      // If no valid Gemini API key is configured, immediately run local Depth-Anything-V2 4-view turnaround!
+      // If no valid Gemini API key is configured, try Free VAST-AI MV-Adapter 768px SDXL GPU first, then local Depth fallback!
       if (!getValidSecret('GEMINI_API_KEY')) {
+        try {
+          const mvViews = await synthesizeWithMvAdapterServer(
+            rawFrontBuf,
+            parsed.mimeType,
+            validAngles,
+            recognition,
+            String(prompt || ''),
+          );
+          const payload = {
+            views: mvViews,
+            mode: 'mv_adapter_gpu',
+            fallbackNotice:
+              'Synthesized 768px HD 360° AI turnaround views using VAST-AI MV-Adapter SDXL (Free GPU).',
+          };
+          setCachedGemini(synthCacheKey, payload);
+          res.json(payload);
+          return;
+        } catch (mvErr) {
+          console.warn('[/api/synthesize-views] MV-Adapter GPU fallback failed, using local depth:', mvErr);
+        }
         const localViews = await synthesizeLocalDepthTurnaround(
           rawFrontBuf,
           parsed.mimeType,
@@ -2019,7 +2291,7 @@ async function startServer() {
           views: localViews,
           mode: 'local_fallback',
           fallbackNotice:
-            'Synthesized locally using Depth-Anything-V2 + RMBG-1.4 (offline mode). Add a free GEMINI_API_KEY in Settings for photorealistic AI turnaround.',
+            'Synthesized locally using Depth-Anything-V2 + RMBG-1.4 (offline mode).',
         };
         setCachedGemini(synthCacheKey, payload);
         res.json(payload);
@@ -2331,23 +2603,49 @@ async function startServer() {
         }
       }
 
-      // Automatically fill any failed Gemini angles using local Depth-Anything-V2 orthographic synthesis
+      // Automatically fill any failed Gemini angles using Free VAST-AI MV-Adapter SDXL (768px) FIRST, then local Depth-Anything-V2!
+      let usedMvAdapter = false;
       if (failedAngles.length > 0) {
+        const stillMissing: Array<'back' | 'left' | 'right'> = [];
         try {
-          const localFill = await synthesizeLocalDepthTurnaround(
+          const mvFill = await synthesizeWithMvAdapterServer(
             rawFrontBuf,
             parsed.mimeType,
             failedAngles,
             recognition,
+            String(prompt || ''),
           );
           for (const fa of failedAngles) {
-            if (localFill[fa]) {
-              views[fa] = localFill[fa];
+            if (mvFill[fa]) {
+              views[fa] = mvFill[fa];
               okCount++;
+              usedMvAdapter = true;
+            } else {
+              stillMissing.push(fa);
             }
           }
-        } catch (localErr) {
-          console.warn('[/api/synthesize-views] Local depth fallback also failed:', localErr);
+        } catch (mvErr) {
+          console.warn('[/api/synthesize-views] MV-Adapter GPU fallback failed:', mvErr);
+          stillMissing.push(...failedAngles);
+        }
+
+        if (stillMissing.length > 0) {
+          try {
+            const localFill = await synthesizeLocalDepthTurnaround(
+              rawFrontBuf,
+              parsed.mimeType,
+              stillMissing,
+              recognition,
+            );
+            for (const fa of stillMissing) {
+              if (localFill[fa]) {
+                views[fa] = localFill[fa];
+                okCount++;
+              }
+            }
+          } catch (localErr) {
+            console.warn('[/api/synthesize-views] Local depth fallback also failed:', localErr);
+          }
         }
       }
 
@@ -2358,12 +2656,17 @@ async function startServer() {
 
       const payload = {
         views,
-        mode: failedAngles.length === 0 ? 'gemini_ai' : 'local_fallback',
-        ...(firstError
+        mode: failedAngles.length === 0 ? 'gemini_ai' : usedMvAdapter ? 'mv_adapter_gpu' : 'local_fallback',
+        ...(usedMvAdapter
           ? {
-              fallbackNotice: `Gemini image synthesis unavailable (${firstError}). Completed with local Depth-Anything-V2 turnaround — check your GEMINI_API_KEY in Settings.`,
+              fallbackNotice:
+                'Synthesized 768px HD 360° AI turnaround views using VAST-AI MV-Adapter SDXL (Free GPU).',
             }
-          : {}),
+          : firstError
+            ? {
+                fallbackNotice: `AI image synthesis unavailable (${firstError}). Completed with local Depth-Anything-V2 turnaround.`,
+              }
+            : {}),
       };
       if (failedAngles.length === 0 && okCount === validAngles.length) {
         setCachedGemini(synthCacheKey, payload);

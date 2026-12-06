@@ -52,6 +52,7 @@ import {
   runBrowserClipRecognition,
   runBrowserDepthMap,
   runBrowserFreeHf3D,
+  runBrowserMvAdapterMultiView,
   runBrowserRmbg,
   runBrowserZero123MultiView,
   synthesizeBrowserTurnaroundCutouts,
@@ -976,18 +977,24 @@ export default function App() {
         }>(res);
 
         if (!data && frontForSynth) {
-          // Static GitHub Pages mode: try REAL Zero123++ 6-view AI diffusion on free HF GPU first,
-          // then fall back to clean transparent-cutout orthographic profiles!
+          // Static GitHub Pages mode: Priority #1 = VAST-AI/MV-Adapter-I2MV-SDXL (768px Tripo3D SDXL multi-view),
+          // Priority #2 = Zero123++ (InstantMesh), Priority #3 = clean local transparent-cutout profiles!
           const resolved: Partial<Record<'back' | 'left' | 'right', string>> = {};
           try {
-            const z123 = await runBrowserZero123MultiView(frontForSynth, angles, seed);
+            const mv = await runBrowserMvAdapterMultiView(
+              frontForSynth,
+              angles,
+              recognition,
+              prompt,
+              seed,
+            );
             setSynthNotice(
-              'Synthesized complete 360° AI turnaround views using Zero123++ (Free GPU). Click Generate 3D Model to sculpt your full PBR .GLB!',
+              'Synthesized 768px HD 360° AI turnaround views using VAST-AI MV-Adapter SDXL (Free GPU). Click Generate 3D Model to sculpt your full PBR .GLB!',
             );
             setTurnaround((prev) => {
               const next = { ...prev };
               for (const a of angles) {
-                const imgUrl = z123.views[a] || frontForSynth;
+                const imgUrl = mv.views[a] || frontForSynth;
                 resolved[a] = imgUrl;
                 next[a] = {
                   rawUrl: imgUrl,
@@ -995,7 +1002,7 @@ export default function App() {
                   depthUrl: null,
                   status: 'ready',
                   source: 'ai_synthesized',
-                  modelUsed: z123.modelUsed,
+                  modelUsed: mv.modelUsed,
                   error: null,
                 };
               }
@@ -1003,32 +1010,57 @@ export default function App() {
             });
             return resolved;
           } catch {
-            const browserViews = await synthesizeBrowserTurnaroundCutouts(
-              frontForSynth,
-              angles,
-              recognition?.estimatedDepthRatio ?? 0.56,
-            );
-            setSynthNotice(
-              'Zero123++ GPU busy — generated clean transparent cutout turnaround previews. Click Generate 3D Model to sculpt a full 360° PBR .GLB on TRELLIS / TripoSG / Hunyuan3D-2.1!',
-            );
-            setTurnaround((prev) => {
-              const next = { ...prev };
-              for (const a of angles) {
-                const imgUrl = browserViews[a] || frontForSynth;
-                resolved[a] = imgUrl;
-                next[a] = {
-                  rawUrl: imgUrl,
-                  cutoutUrl: imgUrl,
-                  depthUrl: null,
-                  status: 'ready',
-                  source: 'local_estimated',
-                  modelUsed: 'browser-rmbg-turnaround',
-                  error: null,
-                };
-              }
-              return next;
-            });
-            return resolved;
+            try {
+              const z123 = await runBrowserZero123MultiView(frontForSynth, angles, seed);
+              setSynthNotice(
+                'Synthesized 360° AI turnaround views using Zero123++ (Free GPU fallback). Click Generate 3D Model to sculpt your full PBR .GLB!',
+              );
+              setTurnaround((prev) => {
+                const next = { ...prev };
+                for (const a of angles) {
+                  const imgUrl = z123.views[a] || frontForSynth;
+                  resolved[a] = imgUrl;
+                  next[a] = {
+                    rawUrl: imgUrl,
+                    cutoutUrl: imgUrl,
+                    depthUrl: null,
+                    status: 'ready',
+                    source: 'ai_synthesized',
+                    modelUsed: z123.modelUsed,
+                    error: null,
+                  };
+                }
+                return next;
+              });
+              return resolved;
+            } catch {
+              const browserViews = await synthesizeBrowserTurnaroundCutouts(
+                frontForSynth,
+                angles,
+                recognition?.estimatedDepthRatio ?? 0.56,
+              );
+              setSynthNotice(
+                'Free multi-view GPU busy — generated clean transparent cutout turnaround previews. Click Generate 3D Model to sculpt a full 360° PBR .GLB on TRELLIS / TripoSG / Hunyuan3D-2.1!',
+              );
+              setTurnaround((prev) => {
+                const next = { ...prev };
+                for (const a of angles) {
+                  const imgUrl = browserViews[a] || frontForSynth;
+                  resolved[a] = imgUrl;
+                  next[a] = {
+                    rawUrl: imgUrl,
+                    cutoutUrl: imgUrl,
+                    depthUrl: null,
+                    status: 'ready',
+                    source: 'local_estimated',
+                    modelUsed: 'browser-rmbg-turnaround',
+                    error: null,
+                  };
+                }
+                return next;
+              });
+              return resolved;
+            }
           }
         }
 
@@ -3817,9 +3849,11 @@ export default function App() {
                                   }`}
                                 >
                                   {state.source === 'ai_synthesized'
-                                    ? state.modelUsed?.includes('Zero123')
-                                      ? 'Zero123++'
-                                      : 'Gemini AI'
+                                    ? state.modelUsed?.includes('MV-Adapter')
+                                      ? 'MV-Adapter HD'
+                                      : state.modelUsed?.includes('Zero123')
+                                        ? 'Zero123++'
+                                        : 'Gemini AI'
                                     : state.source === 'local_estimated'
                                       ? 'Local Depth'
                                       : 'Upload'}
