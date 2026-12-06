@@ -23,9 +23,11 @@ import {
   Orbit,
   Printer,
   Redo2,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   ShieldCheck,
+  SlidersHorizontal,
   Sun,
   Undo2,
 } from 'lucide-react';
@@ -81,10 +83,13 @@ interface Viewport3DProps {
   onResetTransform: () => void;
   onUndo: () => void;
   onRedo: () => void;
+  onRegenerate?: () => void;
+  onEditMesh?: () => void;
   onOpenPrint: () => void;
   onCheckPrintability: () => void;
   onOpenExport: () => void;
   isGenerating?: boolean;
+  elapsedSec?: number;
   genProgress?: number;
   genStage?: string;
   generationViewpoints?: Array<{
@@ -112,13 +117,13 @@ const ENV_CONFIGS: Record<
   }
 > = {
   studio: {
-    bg: 0x181a20,
+    bg: 0x0b1219,
     hemiSky: 0xdbeafe,
-    hemiGround: 0x262936,
-    keyColor: 0xfff4e6,
-    rimColor: 0x7dd3fc,
-    grid1: 0x2e3545,
-    grid2: 0x1f2430,
+    hemiGround: 0x162230,
+    keyColor: 0xfff6eb,
+    rimColor: 0x38bdf8,
+    grid1: 0x223344,
+    grid2: 0x15222e,
     orbClass: 'from-slate-200 to-slate-500',
     label: 'Studio',
   },
@@ -239,14 +244,15 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     onResetTransform,
     onUndo,
     onRedo,
+    onRegenerate,
+    onEditMesh,
     onOpenPrint,
     onCheckPrintability,
     onOpenExport,
     isGenerating = false,
+    elapsedSec = 0,
     genProgress = 0,
     genStage = '',
-    generationViewpoints = [],
-    detectedSubjectNames = [],
   },
   ref,
 ) {
@@ -267,7 +273,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   const transformControlsRef = useRef<TransformControls | null>(null);
   const modelHolderRef = useRef<THREE.Group | null>(null);
   const rigHolderRef = useRef<THREE.Group | null>(null);
+  const idleCrystalRef = useRef<THREE.Group | null>(null);
   const genStageHolderRef = useRef<THREE.Group | null>(null);
+  const genAnimClockRef = useRef(0);
   const isGeneratingRef = useRef(isGenerating);
   isGeneratingRef.current = isGenerating;
   const selectionBoxRef = useRef<THREE.Box3Helper | null>(null);
@@ -667,8 +675,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           needsFollowUp = true;
         }
 
+        if (idleCrystalRef.current && idleCrystalRef.current.visible) {
+          genAnimClockRef.current += delta;
+          idleCrystalRef.current.rotation.y += delta * 0.42;
+          idleCrystalRef.current.position.y = 1.2 + Math.sin(genAnimClockRef.current * 1.4) * 0.06;
+          needsFollowUp = true;
+        }
+
         if (genStageHolderRef.current && genStageHolderRef.current.visible) {
-          genStageHolderRef.current.rotation.y += delta * 0.65;
+          genAnimClockRef.current += delta;
+          genStageHolderRef.current.rotation.y = Math.sin(genAnimClockRef.current * 0.65) * 0.36;
           needsFollowUp = true;
         }
 
@@ -820,7 +836,80 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     requestRenderRef.current();
   }, [modelGroup]);
 
-  // Tripo3D-style live 3D Point-Cloud & 6 Orbital Camera Viewpoints while generating
+  // Idle floating faceted 3D crystal prism (Forma3D / Tripo3D ready state when no model is loaded)
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+
+    if (!idleCrystalRef.current) {
+      const crystalGrp = new THREE.Group();
+      crystalGrp.name = 'Forma3D_Idle_Crystal';
+
+      // Upper mint/cyan + indigo split faceted prism
+      const topGeo = new THREE.OctahedronGeometry(0.54, 0);
+      topGeo.scale(0.68, 1.18, 0.42);
+      const topMat = new THREE.MeshStandardMaterial({
+        color: 0x5eead4,
+        emissive: 0x134e4a,
+        emissiveIntensity: 0.35,
+        roughness: 0.24,
+        metalness: 0.22,
+        flatShading: true,
+      });
+      const topMesh = new THREE.Mesh(topGeo, topMat);
+      topMesh.position.set(-0.08, 0.14, 0.02);
+      crystalGrp.add(topMesh);
+
+      // Right royal-indigo facet
+      const sideGeo = new THREE.OctahedronGeometry(0.5, 0);
+      sideGeo.scale(0.52, 1.05, 0.38);
+      const sideMat = new THREE.MeshStandardMaterial({
+        color: 0x6366f1,
+        emissive: 0x1e1b4b,
+        emissiveIntensity: 0.35,
+        roughness: 0.26,
+        metalness: 0.28,
+        flatShading: true,
+      });
+      const sideMesh = new THREE.Mesh(sideGeo, sideMat);
+      sideMesh.position.set(0.16, 0.08, -0.04);
+      crystalGrp.add(sideMesh);
+
+      // Lower cobalt crystal base
+      const botGeo = new THREE.OctahedronGeometry(0.42, 0);
+      botGeo.scale(0.62, 0.92, 0.36);
+      const botMat = new THREE.MeshStandardMaterial({
+        color: 0x3b82f6,
+        emissive: 0x172554,
+        emissiveIntensity: 0.35,
+        roughness: 0.28,
+        metalness: 0.24,
+        flatShading: true,
+      });
+      const botMesh = new THREE.Mesh(botGeo, botMat);
+      botMesh.position.set(0.02, -0.34, 0.0);
+      crystalGrp.add(botMesh);
+
+      // Crisp faceted wireframe highlights
+      for (const m of [topMesh, sideMesh, botMesh]) {
+        const edgeLine = new THREE.LineSegments(
+          new THREE.EdgesGeometry(m.geometry, 12),
+          new THREE.LineBasicMaterial({ color: 0xa5f3fc, transparent: true, opacity: 0.52 }),
+        );
+        m.add(edgeLine);
+      }
+
+      crystalGrp.position.set(0, 1.2, 0);
+      crystalGrp.rotation.y = 0.45;
+      scene.add(crystalGrp);
+      idleCrystalRef.current = crystalGrp;
+    }
+
+    idleCrystalRef.current.visible = !modelGroup && !isGenerating;
+    requestRenderRef.current();
+  }, [modelGroup, isGenerating]);
+
+  // Tripo3D-style live high-density 3D Point-Cloud Formation while generating
   useEffect(() => {
     const scene = sceneRef.current;
     const holder = modelHolderRef.current;
@@ -860,69 +949,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
     holder.visible = false;
     stage.visible = true;
+    stage.rotation.y = 0;
     clearStage();
 
-    // 1. Orbital camera ring + 6 glowing 3D camera viewpoint frustums around the subject
-    const ringGeo = new THREE.RingGeometry(1.42, 1.445, 72);
-    ringGeo.rotateX(-Math.PI / 2);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x2dd4bf,
-      transparent: true,
-      opacity: 0.42,
-      side: THREE.DoubleSide,
-    });
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.position.y = 0.95;
-    stage.add(ring);
-
-    const camAngles = [
-      { rad: 0, y: 0.95, idx: 0 },
-      { rad: Math.PI / 4, y: 1.12, idx: 1 },
-      { rad: Math.PI / 2, y: 0.95, idx: 2 },
-      { rad: Math.PI, y: 0.95, idx: 3 },
-      { rad: -Math.PI / 2, y: 0.95, idx: 4 },
-      { rad: -Math.PI / 4, y: 1.55, idx: 5 },
-    ];
-    const litCount = Math.max(1, Math.round((genProgress / 100) * camAngles.length));
-
-    camAngles.forEach((ca, idx) => {
-      const r = 1.44;
-      const cx = Math.sin(ca.rad) * r;
-      const cz = Math.cos(ca.rad) * r;
-      const isLit = idx < litCount;
-
-      // Wireframe camera viewpoint frustum pyramid pointing inward toward center (0, 0.95, 0)
-      const coneGeo = new THREE.ConeGeometry(0.14, 0.24, 4, 1, true);
-      coneGeo.rotateX(Math.PI / 2);
-      const edges = new THREE.EdgesGeometry(coneGeo);
-      coneGeo.dispose();
-      const frustum = new THREE.LineSegments(
-        edges,
-        new THREE.LineBasicMaterial({
-          color: isLit ? 0x2dd4bf : 0x475569,
-          transparent: true,
-          opacity: isLit ? 0.92 : 0.45,
-        }),
-      );
-      frustum.position.set(cx, ca.y, cz);
-      frustum.lookAt(0, 0.95, 0);
-      stage.add(frustum);
-
-      // Subtle scan ray to center for active viewpoints
-      if (isLit) {
-        const rayGeo = new THREE.BufferGeometry().setFromPoints([
-          new THREE.Vector3(cx, ca.y, cz),
-          new THREE.Vector3(0, 0.95, 0),
-        ]);
-        const ray = new THREE.Line(
-          rayGeo,
-          new THREE.LineBasicMaterial({ color: 0x2dd4bf, transparent: true, opacity: 0.22 }),
-        );
-        stage.add(ray);
-      }
-    });
-
-    // 2. Sample a live colored 3D Point Cloud from the reference cutout image (or procedural sphere)
+    // Sample a dense, crisp Tripo3D-style silver/white volumetric 3D Point Cloud from the cutout silhouette
     let cancelled = false;
     const addPointCloud = (positions: Float32Array, colors: Float32Array) => {
       if (cancelled || !genStageHolderRef.current?.visible) return;
@@ -930,10 +960,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
       geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
       const mat = new THREE.PointsMaterial({
-        size: 0.036,
+        size: 0.018,
         vertexColors: true,
         transparent: true,
-        opacity: 0.92,
+        opacity: 0.94,
         sizeAttenuation: true,
       });
       const pts = new THREE.Points(geo, mat);
@@ -947,7 +977,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       img.crossOrigin = 'anonymous';
       img.onload = () => {
         if (cancelled) return;
-        const S = 84;
+        const S = 148;
         const cv = document.createElement('canvas');
         cv.width = S;
         cv.height = S;
@@ -955,25 +985,52 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         if (!ctx) return;
         ctx.drawImage(img, 0, 0, S, S);
         const px = ctx.getImageData(0, 0, S, S).data;
-        const ptsList: number[] = [];
-        const colList: number[] = [];
+
+        // Tight crop bounds inside S×S so the point cloud fills the viewport hero framing cleanly
+        let minX = S, maxX = -1, minY = S, maxY = -1;
         for (let y = 0; y < S; y++) {
           for (let x = 0; x < S; x++) {
+            if (px[(y * S + x) * 4 + 3] >= 80) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX <= minX || maxY <= minY) {
+          minX = 0; maxX = S - 1; minY = 0; maxY = S - 1;
+        }
+        const bw = Math.max(1, maxX - minX);
+        const bh = Math.max(1, maxY - minY);
+        const aspect = bw / bh;
+        const worldH = 1.95;
+        const worldW = Math.min(2.15, worldH * aspect);
+
+        const ptsList: number[] = [];
+        const colList: number[] = [];
+        for (let y = minY; y <= maxY; y++) {
+          for (let x = minX; x <= maxX; x++) {
             const idx = (y * S + x) * 4;
             const a = px[idx + 3];
             if (a < 80) continue;
-            const u = x / (S - 1) - 0.5;
-            const v = 1 - y / (S - 1);
-            // Create volumetric front & back 3D point cloud thickness
-            const radial = Math.max(0.05, 1 - Math.hypot(u * 2, (v - 0.5) * 2) * 0.85);
-            const jitter = ((x * 73 + y * 139) % 100) / 100 - 0.5;
-            const zThick = radial * 0.42 + jitter * 0.08;
+            const u = (x - minX) / bw - 0.5;
+            const v = 1 - (y - minY) / bh;
+            const lum = (px[idx] * 0.299 + px[idx + 1] * 0.587 + px[idx + 2] * 0.114) / 255;
+            const radial = Math.max(0.06, 1 - Math.hypot(u * 1.9, (v - 0.5) * 1.9) * 0.72);
+            const h1 = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+            const rnd1 = h1 - Math.floor(h1) - 0.5;
+            const h2 = Math.sin(x * 39.346 + y * 11.135) * 24634.6345;
+            const rnd2 = h2 - Math.floor(h2) - 0.5;
+            const zThick = radial * 0.36 + lum * 0.12;
+            const jx = rnd1 * 0.016;
+            const jy = rnd2 * 0.016;
+
             for (const sign of [1, -1]) {
-              ptsList.push(u * 1.45, v * 1.85 + 0.05, sign * zThick);
-              const r = (px[idx] / 255) * 0.8 + 0.12;
-              const g = (px[idx + 1] / 255) * 0.8 + 0.22;
-              const b = (px[idx + 2] / 255) * 0.8 + 0.24;
-              colList.push(Math.min(1, r), Math.min(1, g), Math.min(1, b));
+              ptsList.push(u * worldW + jx, v * worldH + 0.08 + jy, sign * (zThick + rnd1 * 0.09));
+              // Crisp Tripo3D silver-white monochrome particle palette with subtle luminance contrast
+              const shade = 0.55 + lum * 0.45;
+              colList.push(shade * 0.94, shade * 0.97, Math.min(1, shade * 1.02));
             }
           }
         }
@@ -983,19 +1040,19 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       };
       img.src = referenceThumbUrl;
     } else {
-      const count = 1600;
+      const count = 4200;
       const pos = new Float32Array(count * 3);
       const col = new Float32Array(count * 3);
       for (let i = 0; i < count; i++) {
         const phi = Math.acos(1 - (2 * (i + 0.5)) / count);
         const theta = Math.PI * (1 + Math.sqrt(5)) * i;
-        const rad = 0.68 + ((i % 7) - 3) * 0.03;
+        const rad = 0.68 + ((i % 7) - 3) * 0.025;
         pos[i * 3] = rad * Math.sin(phi) * Math.cos(theta);
-        pos[i * 3 + 1] = 0.95 + rad * Math.cos(phi) * 1.1;
+        pos[i * 3 + 1] = 0.98 + rad * Math.cos(phi) * 1.05;
         pos[i * 3 + 2] = rad * Math.sin(phi) * Math.sin(theta);
-        col[i * 3] = 0.18;
-        col[i * 3 + 1] = 0.84;
-        col[i * 3 + 2] = 0.76;
+        col[i * 3] = 0.82;
+        col[i * 3 + 1] = 0.88;
+        col[i * 3 + 2] = 0.94;
       }
       addPointCloud(pos, col);
     }
@@ -1004,7 +1061,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     return () => {
       cancelled = true;
     };
-  }, [isGenerating, Math.floor(genProgress / 18), referenceThumbUrl]);
+  }, [isGenerating, referenceThumbUrl]);
 
   // Sync TransformControls mode & numeric modelTransform (position, rotationDeg X/Y/Z, scale X/Y/Z)
   useEffect(() => {
@@ -1254,20 +1311,22 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         </div>
       )}
 
-      {/* Top-Right Tripo-style Mesh Readout + Interactive XYZ Axis Orientation Gizmo */}
+      {/* Top-Right Mesh Readout (shown when model is loaded) + Interactive XYZ Axis Orientation Gizmo */}
       <div className="absolute top-3 right-3 z-10 flex items-start gap-3">
-        <div className="hidden sm:grid grid-cols-2 gap-x-4 gap-y-0.5 text-[11px] bg-[#151821]/85 border border-white/8 rounded-lg px-3 py-2 pointer-events-none">
-          <span className="text-slate-400">Topology</span>
-          <span className="text-right text-slate-200 font-medium">Triangle</span>
-          <span className="text-slate-400">Faces</span>
-          <span className="text-right font-mono tabular-nums text-white">
-            {trianglesCount.toLocaleString()}
-          </span>
-          <span className="text-slate-400">Vertices</span>
-          <span className="text-right font-mono tabular-nums text-white">
-            {verticesCount.toLocaleString()}
-          </span>
-        </div>
+        {!isGenerating && modelGroup && trianglesCount > 0 && (
+          <div className="hidden sm:grid grid-cols-2 gap-x-4 gap-y-0.5 text-[11px] bg-[#0e151f]/85 border border-white/8 rounded-lg px-3 py-2 pointer-events-none">
+            <span className="text-slate-400">Topology</span>
+            <span className="text-right text-slate-200 font-medium">Triangle</span>
+            <span className="text-slate-400">Faces</span>
+            <span className="text-right font-mono tabular-nums text-white">
+              {trianglesCount.toLocaleString()}
+            </span>
+            <span className="text-slate-400">Vertices</span>
+            <span className="text-right font-mono tabular-nums text-white">
+              {verticesCount.toLocaleString()}
+            </span>
+          </div>
+        )}
 
         {/* Interactive X / Y / Z Axis Orientation Triad */}
         <div
@@ -1402,84 +1461,27 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         </div>
       </div>
 
-      {/* Tripo3D-Style Live 3D Viewpoints & Subject Isolation Dock during Generation */}
+      {/* Ready-for-New-3D-Model Hero Copy (shown cleanly over grid when idle) */}
+      {!modelGroup && !isGenerating && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-36 z-10 flex flex-col items-center text-center px-4">
+          <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight drop-shadow">
+            Ready for a new 3D model?
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-400 mt-1.5">
+            Generate 3D from an image, or upload your own model
+          </p>
+        </div>
+      )}
+
+      {/* Tripo3D-Style Clean Centered Generating Timer Under Live 3D Point Cloud */}
       {isGenerating && (
-        <div
-          className="absolute left-1/2 -translate-x-1/2 bottom-4 z-20 w-[min(740px,94%)] rounded-2xl bg-[#141822] border border-teal-500/35 shadow-2xl p-3.5"
-        >
-          <div className="flex items-center justify-between gap-3 mb-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="w-2 h-2 rounded-full bg-teal-400 animate-pulse shrink-0" />
-              <span className="text-xs font-semibold text-white truncate">
-                {genStage || 'Synthesizing 3D Viewpoints & Geometry...'}
-              </span>
-            </div>
-            <span className="text-xs font-mono font-semibold text-teal-300 shrink-0">
-              {Math.round(genProgress)}%
-            </span>
+        <div className="pointer-events-none absolute inset-x-0 bottom-36 z-20 flex flex-col items-center text-center px-4">
+          <div className="text-base sm:text-lg font-semibold text-white tracking-tight drop-shadow">
+            Generating... {elapsedSec}s
           </div>
-
-          <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden mb-3">
-            <div
-              className="h-full bg-gradient-to-r from-teal-400 to-cyan-300 transition-all duration-300"
-              style={{ width: `${Math.max(4, Math.min(100, genProgress))}%` }}
-            />
-          </div>
-
-          {detectedSubjectNames.length >= 2 && (
-            <div className="flex flex-wrap items-center gap-1.5 mb-2.5">
-              <span className="text-[10px] font-medium text-teal-300 uppercase tracking-wider">
-                Separate 3D Subjects:
-              </span>
-              {detectedSubjectNames.map((name, i) => (
-                <span
-                  key={`${name}_${i}`}
-                  className="px-2 py-0.5 rounded bg-teal-500/15 border border-teal-400/30 text-[10px] text-teal-100"
-                >
-                  {i + 1}. {name}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {generationViewpoints.length > 0 && (
-            <div className="grid grid-cols-4 gap-2">
-              {generationViewpoints.map((vp) => (
-                <button
-                  key={vp.id}
-                  type="button"
-                  onClick={() => applyCameraPreset(vp.preset)}
-                  className={`flex items-center gap-2 p-1.5 rounded-lg border text-left transition-colors ${
-                    vp.status === 'ready'
-                      ? 'bg-[#1c2230] border-teal-400/40 hover:border-teal-300'
-                      : vp.status === 'generating'
-                        ? 'bg-[#1a1f2c] border-cyan-400/40 animate-pulse'
-                        : 'bg-[#171b26] border-white/10'
-                  }`}
-                >
-                  <div className="w-9 h-9 rounded bg-[#0e1118] border border-white/10 overflow-hidden flex items-center justify-center shrink-0">
-                    {vp.imageUrl ? (
-                      <img
-                        src={vp.imageUrl}
-                        alt={vp.label}
-                        className="w-full h-full object-contain"
-                      />
-                    ) : (
-                      <Camera className="w-3.5 h-3.5 text-slate-500" />
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-[10px] font-semibold text-white truncate">{vp.label}</div>
-                    <div className="text-[9px] text-teal-300/90">
-                      {vp.status === 'ready'
-                        ? '3D Ready'
-                        : vp.status === 'generating'
-                          ? 'Rendering...'
-                          : 'Queued'}
-                    </div>
-                  </div>
-                </button>
-              ))}
+          {genStage && (
+            <div className="text-xs text-cyan-300/90 mt-1 max-w-md truncate">
+              {genStage} ({Math.round(genProgress)}%)
             </div>
           )}
         </div>
@@ -1488,11 +1490,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       {/* Collapsible Bottom Tripo-Style Material Pill + Action Bar */}
       <div
         className={`absolute left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2 transition-transform duration-200 ease-out ${
-          isGenerating
-            ? 'opacity-0 pointer-events-none'
-            : hudCollapsed
-              ? 'bottom-2 translate-y-[calc(100%-30px)]'
-              : 'bottom-3 translate-y-0'
+          hudCollapsed ? 'bottom-2 translate-y-[calc(100%-30px)]' : 'bottom-3 translate-y-0'
         }`}
         style={{ maxWidth: 'min(940px, 95%)' }}
       >
@@ -1587,6 +1585,29 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
           <div className="h-4 w-px bg-white/10 mx-0.5" />
 
+          {onRegenerate && (
+            <button
+              type="button"
+              disabled={isGenerating}
+              onClick={onRegenerate}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-200 hover:text-white hover:bg-white/5 transition-colors whitespace-nowrap disabled:opacity-40"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-slate-300" />
+              Regenerate
+            </button>
+          )}
+
+          {onEditMesh && (
+            <button
+              type="button"
+              onClick={onEditMesh}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-200 hover:text-white hover:bg-white/5 transition-colors whitespace-nowrap"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-slate-300" />
+              Edit mesh
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenPrint}
@@ -1610,13 +1631,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             ) : (
               <ShieldCheck className="w-3.5 h-3.5" />
             )}
-            Check Printability
+            Check printability
           </button>
 
           <button
             type="button"
             onClick={onOpenExport}
-            className="flex items-center gap-1.5 px-3.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold transition-colors whitespace-nowrap ml-0.5"
+            className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-indigo-500 hover:from-cyan-300 hover:to-indigo-400 text-[#061018] text-xs font-semibold transition-all whitespace-nowrap ml-0.5 shadow-lg"
           >
             <Download className="w-3.5 h-3.5" />
             Export
