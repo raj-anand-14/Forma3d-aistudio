@@ -176,7 +176,7 @@ function stripWhiteStudioBg(rgba: Uint8ClampedArray, w: number, h: number): void
     const db = rgba[p + 2] - bb;
     const dist = Math.sqrt(dr * dr + dg * dg + db * db);
     const sat = Math.max(rgba[p], rgba[p + 1], rgba[p + 2]) - Math.min(rgba[p], rgba[p + 1], rgba[p + 2]);
-    return dist < 34 && sat < 26;
+    return dist < 44 && sat < 28;
   };
 
   const push = (x: number, y: number) => {
@@ -980,21 +980,27 @@ export async function runBrowserZero123MultiView(
   const gridObjUrl = URL.createObjectURL(gridBlob);
   try {
     const gridImg = await loadImageElement(gridObjUrl);
-    const tileW = Math.floor(gridImg.width / 2);
-    const tileH = Math.floor(gridImg.height / 3);
+    // Auto-detect grid layout: InstantMesh outputs 3 cols × 2 rows (landscape 960×640);
+    // standard Zero123++ outputs 2 cols × 3 rows (portrait 640×960).
+    const isLandscapeGrid = gridImg.width > gridImg.height;
+    const cols = isLandscapeGrid ? 3 : 2;
+    const rows = isLandscapeGrid ? 2 : 3;
+    const tileW = Math.floor(gridImg.width / cols);
+    const tileH = Math.floor(gridImg.height / rows);
     if (tileW < 64 || tileH < 64) throw new Error('Invalid Zero123++ grid dimensions');
 
-    // Zero123++ 2 cols × 3 rows layout:
-    // (1,0)=+90° Right, (1,1)=+210° Back, (0,2)=+270° Left
-    const tileCoords: Record<'back' | 'left' | 'right', [number, number]> = {
-      right: [1, 0],
-      back: [1, 1],
-      left: [0, 2],
+    // Row-major azimuths: 0=+30°, 1=+90°(Right), 2=+150°, 3=+210°(Back), 4=+270°(Left), 5=+330°
+    const tileIndex: Record<'back' | 'left' | 'right', number> = {
+      right: 1,
+      back: 3,
+      left: 4,
     };
 
     const views: Partial<Record<'back' | 'left' | 'right', string>> = {};
     for (const angle of angles) {
-      const [col, row] = tileCoords[angle];
+      const idx = tileIndex[angle];
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
       const tc = document.createElement('canvas');
       tc.width = tileW;
       tc.height = tileH;
