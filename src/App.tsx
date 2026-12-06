@@ -49,11 +49,14 @@ import { loadGlbToStudioGroup, loadSceneSubjectsToStudioGroup } from './engine/g
 import {
   getBrowserGeminiKey,
   getBrowserHfToken,
+  getBrowserWorkerUrl,
+  isolateBrowserSubjects,
   runBrowserClipRecognition,
   runBrowserDepthMap,
   runBrowserFreeHf3D,
   runBrowserMvAdapterMultiView,
   runBrowserRmbg,
+  runBrowserWorker3D,
   runBrowserZero123MultiView,
   synthesizeBrowserTurnaroundCutouts,
 } from './engine/browserAiEngine';
@@ -297,10 +300,11 @@ export default function App() {
       // Static GitHub Pages mode: run RMBG-1.4 + CLIP in browser & direct free HF GPU Spaces!
     }
     const hasBrowserGem = Boolean(getBrowserGeminiKey());
+    const hasBrowserWorker = Boolean(getBrowserWorkerUrl());
     setCapabilities({
       geminiReady: hasBrowserGem,
       geminiModels: { vision: 'gemini-3.5-flash-lite', fallback: 'gemini-3.5-flash' },
-      imageSynthModels: { fast: 'Zero123++ (Free GPU)', cinema: 'Zero123++ (Free GPU)' },
+      imageSynthModels: { fast: 'MV-Adapter SDXL (Free GPU)', cinema: 'MV-Adapter SDXL (Free GPU)' },
       localAiModels: {
         backgroundRemoval: 'briaai/RMBG-1.4 (Browser)',
         depthEstimation: 'onnx-community/depth-anything-v2-small (Browser)',
@@ -310,13 +314,13 @@ export default function App() {
       cloudProviders: {
         tripo: false,
         fal: false,
-        kaggle: false,
+        kaggle: hasBrowserWorker,
         hf: true,
         hfTokenConfigured: Boolean(getBrowserHfToken()),
       },
       hfZeroGpuCooldownSec: 0,
     });
-    setApiReady(hasBrowserGem);
+    setApiReady(hasBrowserGem || hasBrowserWorker);
   }, []);
 
   useEffect(() => {
@@ -1389,6 +1393,24 @@ export default function App() {
           progressSpan: number,
           stagePrefix: string,
         ): Promise<{ glbProxyUrl: string; providerLabel: string }> => {
+          // If the user configured a Google Colab / Kaggle GPU worker URL in browser storage, use it directly
+          // (works on both GitHub Pages and localhost without shared ZeroGPU quota limits!)
+          if (getBrowserWorkerUrl() && (cloudProvider === 'kaggle' || cloudProvider === 'auto')) {
+            const workerRes = await runBrowserWorker3D({
+              frontDataUrl: payload.frontDataUrl,
+              backDataUrl: payload.backDataUrl,
+              leftDataUrl: payload.leftDataUrl,
+              rightDataUrl: payload.rightDataUrl,
+              qualityTier,
+              seed,
+              onProgress: (pct, stage) => {
+                setGenProgress(Math.min(96, Math.round(progressBase + (pct / 100) * progressSpan)));
+                setGenStage(`${stagePrefix}${stage}`);
+              },
+            });
+            return { glbProxyUrl: workerRes.glbBlobUrl, providerLabel: workerRes.providerLabel };
+          }
+
           const startRes = await fetch('/api/cloud-3d/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1408,6 +1430,9 @@ export default function App() {
             // Static GitHub Pages mode: call CORS-enabled free Hugging Face GPU Spaces (TRELLIS -> TripoSG -> Hunyuan3D-2.1) directly!
             const directRes = await runBrowserFreeHf3D({
               frontDataUrl: payload.frontDataUrl,
+              backDataUrl: payload.backDataUrl,
+              leftDataUrl: payload.leftDataUrl,
+              rightDataUrl: payload.rightDataUrl,
               qualityTier,
               seed,
               onProgress: (pct, stage) => {
@@ -1461,6 +1486,7 @@ export default function App() {
             `Detected ${detectedSubjects.length} separate people — isolating each character cleanly...`,
           );
 
+          let validIsolated: Array<{ subj: (typeof detectedSubjects)[number]; cutoutUrl: string }> = [];
           const isolatedList = await Promise.all(
             detectedSubjects.map(async (subj) => {
               try {
@@ -1474,8 +1500,8 @@ export default function App() {
                     qualityTier,
                   }),
                 });
-                const isoJson = await isoRes.json();
-                if (isoRes.ok && isoJson.cutoutDataUrl) {
+                const isoJson = await safeJsonResponse<{ cutoutDataUrl?: string }>(isoRes);
+                if (isoRes.ok && isoJson?.cutoutDataUrl) {
                   return { subj, cutoutUrl: String(isoJson.cutoutDataUrl) };
                 }
               } catch (isoErr) {
@@ -1485,9 +1511,15 @@ export default function App() {
             }),
           );
 
-          const validIsolated = isolatedList.filter(
+          validIsolated = isolatedList.filter(
             (x): x is { subj: (typeof detectedSubjects)[number]; cutoutUrl: string } => Boolean(x),
           );
+          if (validIsolated.length < 2) {
+            validIsolated = await isolateBrowserSubjects(
+              prep.cutoutUrl || prep.preparedFor3DUrl,
+              detectedSubjects,
+            );
+          }
 
           if (validIsolated.length >= 2) {
             const sceneSubjects: SceneSubjectAsset[] = [];
@@ -1664,25 +1696,19 @@ export default function App() {
         return;
       } catch (err) {
         const isQuotaExhausted = err instanceof Error && err.message === '__FALLBACK_LOCAL__';
-        if (activeEngine === 'auto') {
-          // Gracefully fall through to built-in local 4-View SDF + Depth-Anything-V2 engine in auto mode!
-          setSynthNotice(
-            isQuotaExhausted
-              ? 'Cloud GPU quota is cooling down — automatically switched to Built-in Local Depth-Anything-V2 3D Engine.'
-              : `Cloud GPU unavailable (${err instanceof Error ? err.message : 'error'}) — automatically switched to Local 3D Engine.`,
+        // Never silently generate a low-quality 2.5D fallback mesh when Cloud GPU was requested —
+        // surface an honest error with 1-click Colab / Kaggle GPU setup (4-View SDF remains available explicitly).
+        if (isQuotaExhausted) {
+          setGenError(
+            'Free Hugging Face ZeroGPU 3D quota is exhausted (0s left). Connect your free Google Colab (no phone needed) or Kaggle T4×2 GPU notebook below for full Hunyuan3D-2 PBR .GLB generation.',
           );
-          setGenStage('Cloud GPU unavailable — switching to Local Depth-Anything-V2 3D Engine...');
         } else {
-          if (isQuotaExhausted) {
-            setGenError(
-              'Free Hugging Face ZeroGPU 3D quota is temporarily exhausted (0s left). Connect a free Kaggle GPU notebook (30 hrs/week NVIDIA T4×2) or switch 3D Engine to Auto 360° / 4-View SDF.',
-            );
-          } else {
-            setGenError(err instanceof Error ? err.message : 'Cloud GPU 3D generation failed.');
-          }
-          setIsGenerating(false);
-          return;
+          setGenError(
+            `${err instanceof Error ? err.message : 'Cloud GPU 3D generation failed.'} Connect your free Google Colab / Kaggle GPU notebook below for reliable neural .GLB models.`,
+          );
         }
+        setIsGenerating(false);
+        return;
       }
     }
 
@@ -2281,7 +2307,7 @@ export default function App() {
                             id: 'auto',
                             label:
                               capabilities?.cloudProviders.kaggle && capabilities?.cloudProviders.hf
-                                ? 'Kaggle + HF'
+                                ? 'Colab/Kaggle + HF'
                                 : hasCloudProviderReady
                                   ? 'Auto Cloud'
                                   : 'Auto 360°',
@@ -2316,7 +2342,7 @@ export default function App() {
                                 : 'bg-[#0e1118] text-slate-400 border-white/8 hover:text-white'
                             }`}
                           >
-                            Kaggle T4×2
+                            Colab / Kaggle GPU
                           </button>
                         )}
                         {capabilities?.cloudProviders.hf && (
@@ -2336,11 +2362,11 @@ export default function App() {
                     )}
                     {!capabilities?.cloudProviders.kaggle && (
                       <a
-                        href="/api/kaggle-worker/notebook"
-                        download="forma3d_kaggle_gpu_worker.ipynb"
+                        href={`${import.meta.env.BASE_URL}notebooks/forma3d_gpu_worker.ipynb`}
+                        download="forma3d_gpu_worker.ipynb"
                         className="mt-1 flex items-center justify-between px-2.5 py-1.5 rounded-md bg-[#0e141b] border border-teal-500/25 text-[10px] text-teal-300 hover:bg-teal-500/10 transition-colors"
                       >
-                        <span>+ Pair Free Kaggle GPU (30h/wk T4×2)</span>
+                        <span>+ Pair Free Colab / Kaggle GPU (Hunyuan3D-2)</span>
                         <span className="font-mono text-[9px] text-teal-400">.ipynb</span>
                       </a>
                     )}
@@ -3631,12 +3657,19 @@ export default function App() {
                 <div className="rounded-lg bg-rose-500/10 border border-rose-500/25 p-2.5 space-y-2">
                   <p className="text-[11px] text-rose-300 leading-snug break-words">{genError}</p>
                   <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(true)}
+                      className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+                    >
+                      Connect Colab / Kaggle GPU URL
+                    </button>
                     <a
-                      href="/api/kaggle-worker/notebook"
-                      download="forma3d_kaggle_gpu_worker.ipynb"
+                      href={`${import.meta.env.BASE_URL}notebooks/forma3d_gpu_worker.ipynb`}
+                      download="forma3d_gpu_worker.ipynb"
                       className="text-[11px] font-semibold text-teal-300 hover:text-teal-200 underline underline-offset-2"
                     >
-                      Download Kaggle Free GPU Notebook (.ipynb)
+                      Download Colab / Kaggle Notebook (.ipynb)
                     </a>
                     {frontImage && engine !== 'multiview_sdf' && genMode !== 'text' && (
                       <button

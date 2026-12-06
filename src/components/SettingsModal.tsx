@@ -1,11 +1,18 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Cloud, Cpu, KeyRound, Loader2, Save, Trash2, X } from 'lucide-react';
+import { CheckCircle2, Cloud, Cpu, Download, KeyRound, Loader2, Power, Save, Trash2, Wifi, X } from 'lucide-react';
 import {
+  checkBrowserWorkerHealth,
   getBrowserGeminiKey,
   getBrowserHfToken,
+  getBrowserWorkerToken,
+  getBrowserWorkerUrl,
   setBrowserGeminiKey,
   setBrowserHfToken,
+  setBrowserWorkerToken,
+  setBrowserWorkerUrl,
+  shutdownBrowserWorker,
 } from '../engine/browserAiEngine';
+import type { GpuWorkerHealth } from '../engine/browserAiEngine';
 import type { ServerCapabilities } from '../types/studio';
 
 interface SettingsModalProps {
@@ -47,18 +54,18 @@ const KEY_FIELDS: KeyFieldSpec[] = [
   },
   {
     key: 'KAGGLE_3D_URL',
-    label: 'Kaggle GPU Worker URL',
-    badge: 'Free 30h/wk T4×2',
+    label: 'Colab / Kaggle GPU Worker URL',
+    badge: 'Free T4 GPU · No Shared Quota',
     placeholder: 'https://xxxx.trycloudflare.com',
-    help: 'Live tunnel URL printed by the downloadable Kaggle Hunyuan3D-2 notebook.',
+    help: 'Live tunnel URL printed by the Forma3D Colab/Kaggle Hunyuan3D-2 notebook (auto-stops after 15m idle).',
     isUrl: true,
   },
   {
     key: 'KAGGLE_3D_TOKEN',
-    label: 'Kaggle Worker Token (Optional)',
-    badge: 'Free Auth Header',
+    label: 'GPU Worker Token (Optional)',
+    badge: 'Optional Auth Header',
     placeholder: 'Optional bearer token',
-    help: 'Only needed if you set KAGGLE_3D_TOKEN in your Kaggle notebook secrets.',
+    help: 'Only needed if you set KAGGLE_3D_TOKEN in your Colab/Kaggle notebook.',
   },
 ];
 
@@ -70,14 +77,31 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   const [staticMode, setStaticMode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [workerHealth, setWorkerHealth] = useState<GpuWorkerHealth | null>(null);
+  const [testingWorker, setTestingWorker] = useState(false);
 
+  const notebookUrl = `${import.meta.env.BASE_URL}notebooks/forma3d_gpu_worker.ipynb`;
   const maskBrowserVal = (v: string) => (v.length <= 8 ? '••••' : `${v.slice(0, 4)}••••${v.slice(-4)}`);
+
+  const buildBrowserStatusMap = () => {
+    const gemKey = getBrowserGeminiKey();
+    const hfTok = getBrowserHfToken();
+    const wUrl = getBrowserWorkerUrl();
+    const wTok = getBrowserWorkerToken();
+    return {
+      GEMINI_API_KEY: { configured: Boolean(gemKey), masked: gemKey ? maskBrowserVal(gemKey) : '' },
+      HF_TOKEN: { configured: Boolean(hfTok), masked: hfTok ? maskBrowserVal(hfTok) : '' },
+      KAGGLE_3D_URL: { configured: Boolean(wUrl), masked: wUrl },
+      KAGGLE_3D_TOKEN: { configured: Boolean(wTok), masked: wTok ? maskBrowserVal(wTok) : '' },
+    };
+  };
 
   useEffect(() => {
     if (!open) return;
     setLoading(true);
     setError(null);
     setSavedMsg(null);
+    setWorkerHealth(null);
     setDrafts({});
     fetch('/api/settings')
       .then(async (r) => {
@@ -91,39 +115,53 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
       })
       .catch(() => {
         setStaticMode(true);
-        const hfTok = getBrowserHfToken();
-        const gemKey = getBrowserGeminiKey();
-        setStatusMap({
-          GEMINI_API_KEY: { configured: Boolean(gemKey), masked: gemKey ? maskBrowserVal(gemKey) : '' },
-          HF_TOKEN: { configured: Boolean(hfTok), masked: hfTok ? maskBrowserVal(hfTok) : '' },
-        });
+        setStatusMap(buildBrowserStatusMap());
       })
       .finally(() => setLoading(false));
   }, [open]);
 
   if (!open) return null;
 
+  const handleTestWorker = async () => {
+    setTestingWorker(true);
+    setError(null);
+    const h = await checkBrowserWorkerHealth(drafts.KAGGLE_3D_URL?.trim() || undefined, drafts.KAGGLE_3D_TOKEN?.trim() || undefined);
+    setWorkerHealth(h);
+    setTestingWorker(false);
+  };
+
+  const handleStopWorker = async () => {
+    setTestingWorker(true);
+    const ok = await shutdownBrowserWorker(drafts.KAGGLE_3D_URL?.trim() || undefined, drafts.KAGGLE_3D_TOKEN?.trim() || undefined);
+    setWorkerHealth(ok ? { ok: false, error: 'Worker stopped cleanly to save GPU quota.' } : { ok: false, error: 'Could not reach worker.' });
+    setTestingWorker(false);
+  };
+
   const handleSave = async () => {
+    const wUrlVal = drafts.KAGGLE_3D_URL?.trim();
+    const wTokVal = drafts.KAGGLE_3D_TOKEN?.trim();
+    const hfVal = drafts.HF_TOKEN?.trim();
+    const gemVal = drafts.GEMINI_API_KEY?.trim();
+
     if (staticMode) {
-      const hfVal = drafts.HF_TOKEN?.trim();
-      const gemVal = drafts.GEMINI_API_KEY?.trim();
-      if (!hfVal && !gemVal) {
-        setSavedMsg('Enter your free Gemini API key or Hugging Face token to save in this browser.');
+      if (!hfVal && !gemVal && !wUrlVal && !wTokVal) {
+        setSavedMsg('Enter a Gemini API key, Hugging Face token, or Colab/Kaggle GPU Worker URL to save.');
         return;
       }
       if (gemVal) setBrowserGeminiKey(gemVal);
       if (hfVal) setBrowserHfToken(hfVal);
-      const nextGem = getBrowserGeminiKey();
-      const nextHf = getBrowserHfToken();
-      setStatusMap({
-        GEMINI_API_KEY: { configured: Boolean(nextGem), masked: nextGem ? maskBrowserVal(nextGem) : '' },
-        HF_TOKEN: { configured: Boolean(nextHf), masked: nextHf ? maskBrowserVal(nextHf) : '' },
-      });
+      if (wUrlVal) setBrowserWorkerUrl(wUrlVal);
+      if (wTokVal) setBrowserWorkerToken(wTokVal);
+      setStatusMap(buildBrowserStatusMap());
       setDrafts({});
-      setSavedMsg('Saved in browser storage and activated immediately for Gemini Vision + Free HF GPU 3D.');
+      setSavedMsg('Saved in browser storage and activated immediately for Colab/Kaggle GPU 3D + Gemini Vision.');
       await onSaved();
       return;
     }
+
+    // Also mirror worker URL/token in browser localStorage so direct browser calls work seamlessly
+    if (wUrlVal) setBrowserWorkerUrl(wUrlVal);
+    if (wTokVal) setBrowserWorkerToken(wTokVal);
 
     const payload: Record<string, string> = {};
     for (const field of KEY_FIELDS) {
@@ -162,15 +200,12 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   };
 
   const handleClearKey = async (key: SecretKeyName) => {
+    if (key === 'KAGGLE_3D_URL') setBrowserWorkerUrl(null);
+    if (key === 'KAGGLE_3D_TOKEN') setBrowserWorkerToken(null);
     if (staticMode) {
       if (key === 'HF_TOKEN') setBrowserHfToken(null);
       if (key === 'GEMINI_API_KEY') setBrowserGeminiKey(null);
-      const nextGem = getBrowserGeminiKey();
-      const nextHf = getBrowserHfToken();
-      setStatusMap({
-        GEMINI_API_KEY: { configured: Boolean(nextGem), masked: nextGem ? maskBrowserVal(nextGem) : '' },
-        HF_TOKEN: { configured: Boolean(nextHf), masked: nextHf ? maskBrowserVal(nextHf) : '' },
-      });
+      setStatusMap(buildBrowserStatusMap());
       setSavedMsg(`Cleared browser ${key}.`);
       await onSaved();
       return;
@@ -269,10 +304,54 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
               </div>
             ) : (
               <div className="space-y-3">
-                {(staticMode
-                  ? KEY_FIELDS.filter((f) => f.key === 'GEMINI_API_KEY' || f.key === 'HF_TOKEN')
-                  : KEY_FIELDS
-                ).map((field) => {
+                {/* 1-Click Free Google Colab / Kaggle GPU Setup Card */}
+                <div className="rounded-xl bg-[#0e1920] border border-cyan-500/30 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-cyan-200">
+                      Free Google Colab / Kaggle GPU Worker (Hunyuan3D-2 PBR)
+                    </span>
+                    <a
+                      href={notebookUrl}
+                      download="forma3d_gpu_worker.ipynb"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-100 text-[11px] font-semibold transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download Notebook (.ipynb)
+                    </a>
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Open in <strong>Google Colab</strong> (Runtime → T4 GPU, no phone needed) or <strong>Kaggle</strong> (T4×2 + Internet), click <strong>Run All</strong>, and paste the printed <code className="text-cyan-300">trycloudflare.com</code> URL below. Auto-stops after 15m idle.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={testingWorker}
+                      onClick={() => void handleTestWorker()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 border border-white/15 text-slate-100 text-[11px] font-medium transition-colors disabled:opacity-50"
+                    >
+                      <Wifi className="w-3 h-3 text-teal-300" />
+                      Test GPU Connection
+                    </button>
+                    <button
+                      type="button"
+                      disabled={testingWorker}
+                      onClick={() => void handleStopWorker()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-[11px] font-medium transition-colors disabled:opacity-50"
+                    >
+                      <Power className="w-3 h-3" />
+                      Stop GPU (Save Quota)
+                    </button>
+                    {workerHealth && (
+                      <span className={`text-[11px] font-mono ${workerHealth.ok ? 'text-teal-300' : 'text-amber-300'}`}>
+                        {workerHealth.ok
+                          ? `Connected: ${workerHealth.gpu || 'GPU'} · Auto-stop in ${Math.ceil((workerHealth.idleSecondsRemaining ?? 900) / 60)}m`
+                          : workerHealth.error}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {KEY_FIELDS.map((field) => {
                   const st = statusMap[field.key];
                   return (
                     <div

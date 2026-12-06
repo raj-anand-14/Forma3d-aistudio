@@ -4,6 +4,202 @@ const LOCAL_CLIP_MODEL = 'Xenova/clip-vit-base-patch32';
 const LOCAL_DEPTH_MODEL = 'onnx-community/depth-anything-v2-small';
 const BROWSER_HF_TOKEN_KEY = 'forma3d_browser_hf_token';
 const BROWSER_GEMINI_KEY = 'forma3d_browser_gemini_key';
+const BROWSER_WORKER_URL_KEY = 'forma3d_gpu_worker_url';
+const BROWSER_WORKER_TOKEN_KEY = 'forma3d_gpu_worker_token';
+
+export function getBrowserWorkerUrl(): string {
+  try {
+    return (localStorage.getItem(BROWSER_WORKER_URL_KEY) || '').trim().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function setBrowserWorkerUrl(url: string | null): void {
+  try {
+    const clean = (url || '').trim().replace(/\/+$/, '');
+    if (!clean) localStorage.removeItem(BROWSER_WORKER_URL_KEY);
+    else localStorage.setItem(BROWSER_WORKER_URL_KEY, clean);
+  } catch {
+    // ignore
+  }
+}
+
+export function getBrowserWorkerToken(): string {
+  try {
+    return (localStorage.getItem(BROWSER_WORKER_TOKEN_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setBrowserWorkerToken(token: string | null): void {
+  try {
+    if (!token || !token.trim()) localStorage.removeItem(BROWSER_WORKER_TOKEN_KEY);
+    else localStorage.setItem(BROWSER_WORKER_TOKEN_KEY, token.trim());
+  } catch {
+    // ignore
+  }
+}
+
+export interface GpuWorkerHealth {
+  ok: boolean;
+  gpu?: string;
+  hasPbrPaint?: boolean;
+  idleSecondsRemaining?: number;
+  totalJobs?: number;
+  error?: string;
+}
+
+export async function checkBrowserWorkerHealth(
+  overrideUrl?: string,
+  overrideToken?: string,
+): Promise<GpuWorkerHealth> {
+  const base = (overrideUrl ?? getBrowserWorkerUrl()).trim().replace(/\/+$/, '');
+  if (!base) return { ok: false, error: 'No Colab/Kaggle Worker URL configured.' };
+  const tok = (overrideToken ?? getBrowserWorkerToken()).trim();
+  const headers: Record<string, string> = tok ? { Authorization: `Bearer ${tok}` } : {};
+  try {
+    const res = await fetch(`${base}/health`, { headers, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return { ok: false, error: `Worker returned HTTP ${res.status}` };
+    const data = (await res.json()) as GpuWorkerHealth;
+    return { ...data, ok: Boolean(data?.ok) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Could not reach GPU worker.' };
+  }
+}
+
+export async function shutdownBrowserWorker(overrideUrl?: string, overrideToken?: string): Promise<boolean> {
+  const base = (overrideUrl ?? getBrowserWorkerUrl()).trim().replace(/\/+$/, '');
+  if (!base) return false;
+  const tok = (overrideToken ?? getBrowserWorkerToken()).trim();
+  const headers: Record<string, string> = tok ? { Authorization: `Bearer ${tok}` } : {};
+  try {
+    const res = await fetch(`${base}/shutdown`, { method: 'POST', headers, signal: AbortSignal.timeout(8000) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function runBrowserWorker3D(params: {
+  frontDataUrl: string;
+  backDataUrl?: string;
+  leftDataUrl?: string;
+  rightDataUrl?: string;
+  qualityTier: QualityTier;
+  seed: number;
+  onProgress?: (pct: number, stage: string) => void;
+}): Promise<{ glbBlobUrl: string; providerLabel: string }> {
+  const base = getBrowserWorkerUrl();
+  if (!base) throw new Error('Colab/Kaggle GPU Worker URL not configured.');
+  if (!/^https?:\/\//i.test(base) || /kaggle\.com\/code|colab\.research\.google\.com/i.test(base)) {
+    throw new Error(
+      'Worker URL must be the https://xxxx.trycloudflare.com tunnel URL printed by the notebook (not the Colab/Kaggle page URL).',
+    );
+  }
+  const tok = getBrowserWorkerToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+  };
+
+  params.onProgress?.(25, 'Stage 2/4 · Sending clean cutout to your Colab/Kaggle Hunyuan3D-2 GPU...');
+  const res = await fetch(`${base}/generate-3d`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      frontDataUrl: params.frontDataUrl,
+      backDataUrl: params.backDataUrl ?? null,
+      leftDataUrl: params.leftDataUrl ?? null,
+      rightDataUrl: params.rightDataUrl ?? null,
+      seed: Number.isFinite(params.seed) ? params.seed : 42,
+      qualityTier: params.qualityTier,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Colab/Kaggle GPU Worker error (${res.status}): ${errText.slice(0, 180)}`);
+  }
+  params.onProgress?.(94, 'Stage 4/4 · Finalizing Hunyuan3D-2 PBR .GLB from your GPU...');
+  const blob = await res.blob();
+  if (!blob || blob.size < 100) {
+    throw new Error('Colab/Kaggle GPU Worker returned an empty .GLB file.');
+  }
+  return {
+    glbBlobUrl: URL.createObjectURL(blob),
+    providerLabel: 'Colab / Kaggle Hunyuan3D-2 GPU',
+  };
+}
+
+/**
+ * Splits a clean multi-subject transparent cutout into individual per-character crops
+ * using detected subject depth/X ordering so each character can be generated as its own .GLB.
+ */
+export async function isolateBrowserSubjects(
+  cutoutDataUrl: string,
+  subjects: DetectedSceneSubject[],
+): Promise<Array<{ subj: DetectedSceneSubject; cutoutUrl: string }>> {
+  if (subjects.length < 2) return [];
+  const img = await loadImageElement(cutoutDataUrl);
+  const w = img.width;
+  const h = img.height;
+  const cv = document.createElement('canvas');
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(img, 0, 0);
+  const px = ctx.getImageData(0, 0, w, h).data;
+
+  // Find overall foreground bounds
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (px[(y * w + x) * 4 + 3] >= 60) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX <= minX || maxY <= minY) return [];
+
+  const sorted = [...subjects]
+    .slice(0, 3)
+    .sort((a, b) => (a.xOffset ?? 0) - (b.xOffset ?? 0));
+  const bw = maxX - minX + 1;
+  const n = sorted.length;
+
+  return sorted.map((subj, idx) => {
+    // Give each character a generous overlapping horizontal slice centered on their position
+    const sliceStart = Math.max(0, Math.round(minX + (idx / n) * bw - (idx > 0 ? bw * 0.08 : bw * 0.04)));
+    const sliceEnd = Math.min(w, Math.round(minX + ((idx + 1) / n) * bw + (idx < n - 1 ? bw * 0.08 : bw * 0.04)));
+    const sw = Math.max(32, sliceEnd - sliceStart);
+    const outSize = 768;
+    const outCv = document.createElement('canvas');
+    outCv.width = outSize;
+    outCv.height = outSize;
+    const octx = outCv.getContext('2d')!;
+    const pad = Math.round(outSize * 0.06);
+    const avail = outSize - pad * 2;
+    const scale = Math.min(avail / sw, avail / Math.max(1, maxY - minY + 1));
+    const dw = Math.round(sw * scale);
+    const dh = Math.round((maxY - minY + 1) * scale);
+    octx.drawImage(
+      cv,
+      sliceStart,
+      minY,
+      sw,
+      maxY - minY + 1,
+      Math.round((outSize - dw) / 2),
+      Math.round((outSize - dh) / 2),
+      dw,
+      dh,
+    );
+    return { subj, cutoutUrl: outCv.toDataURL('image/png') };
+  });
+}
 
 export function getBrowserHfToken(): string {
   try {
@@ -1546,11 +1742,20 @@ export async function synthesizeBrowserTurnaroundCutouts(
  */
 export async function runBrowserFreeHf3D(params: {
   frontDataUrl: string;
+  backDataUrl?: string;
+  leftDataUrl?: string;
+  rightDataUrl?: string;
   qualityTier: QualityTier;
   seed: number;
   onProgress?: (pct: number, stage: string) => void;
 }): Promise<{ glbBlobUrl: string; providerLabel: string }> {
   const { frontDataUrl, qualityTier, seed, onProgress } = params;
+
+  // 0. Priority #1: User's own Google Colab / Kaggle Free GPU Worker (no shared quota, full Hunyuan3D-2 PBR!)
+  if (getBrowserWorkerUrl()) {
+    return runBrowserWorker3D(params);
+  }
+
   const imgBlob = await dataUrlToBlob(frontDataUrl);
   const numSeed = Number.isFinite(seed) ? seed : 42;
   const errors: string[] = [];
