@@ -1,0 +1,6 @@
+{
+  "name": "Forma3D Studio",
+  "description": "Fast AI-powered Image-to-3D and Text-to-3D model reconstruction studio with interactive PBR viewport, mesh segmentation, retopology, 3D print checks, and GLB/OBJ/STL export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

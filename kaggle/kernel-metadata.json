@@ -1,0 +1,15 @@
+{
+  "id": "anandrajkaveri/forma3d-studio-gpu-worker",
+  "title": "Forma3D Studio GPU Worker",
+  "code_file": "forma3d_kaggle_gpu_worker.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
