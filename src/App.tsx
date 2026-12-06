@@ -175,6 +175,7 @@ export default function App() {
   const [topSection, setTopSection] = useState<TopSection>('workspace');
   const [activeTool, setActiveTool] = useState<StudioToolTab>('image');
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [samplesOpen, setSamplesOpen] = useState(false);
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -2166,8 +2167,21 @@ export default function App() {
           </a>
         </nav>
 
-        {/* Zone 3: Settings & Primary Action */}
+        {/* Zone 3: Inspector Toggle, Settings & Primary Action */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setInspectorOpen((v) => !v)}
+            title="Toggle Transform & Mesh Hierarchy Inspector"
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              inspectorOpen
+                ? 'bg-teal-500/15 border-cyan-400/40 text-cyan-200'
+                : 'bg-[#141b26] hover:bg-[#1c2635] border-white/10 text-slate-300'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 text-cyan-300" />
+            <span className="hidden md:inline">Inspector</span>
+          </button>
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
@@ -3863,34 +3877,36 @@ export default function App() {
           />
         </main>
 
-        {/* Right Inspector */}
-        <RightInspector
-          parts={partStates}
-          selectedPartId={selectedPartId}
-          soloPartId={soloPartId}
-          stats={meshStats}
-          targetHeightMm={targetHeightMm}
-          exportBusy={exportBusy}
-          modelTransform={modelTransform}
-          transformMode={transformMode}
-          assets={sessionAssets}
-          activeAssetId={activeBlueprint.id}
-          onSelectPart={setSelectedPartId}
-          onTogglePartVisibility={handleToggleVisibility}
-          onToggleSoloPart={handleToggleSolo}
-          onUpdatePartMaterial={handleUpdatePartMaterial}
-          onResetParts={() => {
-            setPartOverrides({});
-            setSoloPartId(null);
-            setSelectedPartId(null);
-          }}
-          onChangeTransformMode={setTransformMode}
-          onTransformChange={setModelTransform}
-          onResetTransform={() => setModelTransform(DEFAULT_MODEL_TRANSFORM)}
-          onSelectAsset={handleSelectAsset}
-          onOpenExport={() => setExportModalOpen(true)}
-          onExport={handleExport}
-        />
+        {/* Collapsible Right Inspector (hidden by default for full-width Tripo3D / Forma3D viewport) */}
+        {inspectorOpen && (
+          <RightInspector
+            parts={partStates}
+            selectedPartId={selectedPartId}
+            soloPartId={soloPartId}
+            stats={meshStats}
+            targetHeightMm={targetHeightMm}
+            exportBusy={exportBusy}
+            modelTransform={modelTransform}
+            transformMode={transformMode}
+            assets={sessionAssets}
+            activeAssetId={activeBlueprint.id}
+            onSelectPart={setSelectedPartId}
+            onTogglePartVisibility={handleToggleVisibility}
+            onToggleSoloPart={handleToggleSolo}
+            onUpdatePartMaterial={handleUpdatePartMaterial}
+            onResetParts={() => {
+              setPartOverrides({});
+              setSoloPartId(null);
+              setSelectedPartId(null);
+            }}
+            onChangeTransformMode={setTransformMode}
+            onTransformChange={setModelTransform}
+            onResetTransform={() => setModelTransform(DEFAULT_MODEL_TRANSFORM)}
+            onSelectAsset={handleSelectAsset}
+            onOpenExport={() => setExportModalOpen(true)}
+            onExport={handleExport}
+          />
+        )}
       </div>
 
       <SamplesDrawer

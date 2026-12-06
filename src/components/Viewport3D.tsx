@@ -845,62 +845,66 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       const crystalGrp = new THREE.Group();
       crystalGrp.name = 'Forma3D_Idle_Crystal';
 
-      // Upper mint/cyan + indigo split faceted prism
-      const topGeo = new THREE.OctahedronGeometry(0.54, 0);
-      topGeo.scale(0.68, 1.18, 0.42);
-      const topMat = new THREE.MeshStandardMaterial({
+      // Sleek chamfered dual-tone faceted crystal prism (mint/cyan left + royal-indigo right + cobalt lower diamond)
+      const leftGeo = new THREE.CylinderGeometry(0.42, 0.36, 0.22, 6, 1);
+      leftGeo.rotateX(Math.PI / 2);
+      leftGeo.scale(0.62, 1.48, 0.92);
+      const leftMat = new THREE.MeshStandardMaterial({
         color: 0x5eead4,
-        emissive: 0x134e4a,
-        emissiveIntensity: 0.35,
+        emissive: 0x0f766e,
+        emissiveIntensity: 0.3,
         roughness: 0.24,
-        metalness: 0.22,
+        metalness: 0.18,
         flatShading: true,
       });
-      const topMesh = new THREE.Mesh(topGeo, topMat);
-      topMesh.position.set(-0.08, 0.14, 0.02);
-      crystalGrp.add(topMesh);
+      const leftMesh = new THREE.Mesh(leftGeo, leftMat);
+      leftMesh.position.set(-0.14, 0.22, 0.04);
+      leftMesh.rotation.y = -0.22;
+      crystalGrp.add(leftMesh);
 
-      // Right royal-indigo facet
-      const sideGeo = new THREE.OctahedronGeometry(0.5, 0);
-      sideGeo.scale(0.52, 1.05, 0.38);
-      const sideMat = new THREE.MeshStandardMaterial({
+      // Right royal-indigo beveled slab
+      const rightGeo = new THREE.CylinderGeometry(0.4, 0.34, 0.22, 6, 1);
+      rightGeo.rotateX(Math.PI / 2);
+      rightGeo.scale(0.56, 1.38, 0.88);
+      const rightMat = new THREE.MeshStandardMaterial({
         color: 0x6366f1,
-        emissive: 0x1e1b4b,
-        emissiveIntensity: 0.35,
+        emissive: 0x312e81,
+        emissiveIntensity: 0.32,
         roughness: 0.26,
-        metalness: 0.28,
-        flatShading: true,
-      });
-      const sideMesh = new THREE.Mesh(sideGeo, sideMat);
-      sideMesh.position.set(0.16, 0.08, -0.04);
-      crystalGrp.add(sideMesh);
-
-      // Lower cobalt crystal base
-      const botGeo = new THREE.OctahedronGeometry(0.42, 0);
-      botGeo.scale(0.62, 0.92, 0.36);
-      const botMat = new THREE.MeshStandardMaterial({
-        color: 0x3b82f6,
-        emissive: 0x172554,
-        emissiveIntensity: 0.35,
-        roughness: 0.28,
         metalness: 0.24,
         flatShading: true,
       });
+      const rightMesh = new THREE.Mesh(rightGeo, rightMat);
+      rightMesh.position.set(0.16, 0.18, -0.05);
+      rightMesh.rotation.y = 0.32;
+      crystalGrp.add(rightMesh);
+
+      // Lower cobalt faceted wedge
+      const botGeo = new THREE.OctahedronGeometry(0.36, 0);
+      botGeo.scale(0.68, 0.88, 0.42);
+      const botMat = new THREE.MeshStandardMaterial({
+        color: 0x3b82f6,
+        emissive: 0x1e3a8a,
+        emissiveIntensity: 0.32,
+        roughness: 0.26,
+        metalness: 0.22,
+        flatShading: true,
+      });
       const botMesh = new THREE.Mesh(botGeo, botMat);
-      botMesh.position.set(0.02, -0.34, 0.0);
+      botMesh.position.set(0.03, -0.34, 0.0);
       crystalGrp.add(botMesh);
 
-      // Crisp faceted wireframe highlights
-      for (const m of [topMesh, sideMesh, botMesh]) {
+      // Crisp faceted wireframe edge highlights
+      for (const m of [leftMesh, rightMesh, botMesh]) {
         const edgeLine = new THREE.LineSegments(
-          new THREE.EdgesGeometry(m.geometry, 12),
-          new THREE.LineBasicMaterial({ color: 0xa5f3fc, transparent: true, opacity: 0.52 }),
+          new THREE.EdgesGeometry(m.geometry, 14),
+          new THREE.LineBasicMaterial({ color: 0xa5f3fc, transparent: true, opacity: 0.55 }),
         );
         m.add(edgeLine);
       }
 
-      crystalGrp.position.set(0, 1.2, 0);
-      crystalGrp.rotation.y = 0.45;
+      crystalGrp.position.set(0, 1.48, 0);
+      crystalGrp.rotation.y = 0.38;
       scene.add(crystalGrp);
       idleCrystalRef.current = crystalGrp;
     }
@@ -1461,39 +1465,39 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         </div>
       </div>
 
-      {/* Ready-for-New-3D-Model Hero Copy (shown cleanly over grid when idle) */}
-      {!modelGroup && !isGenerating && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-36 z-10 flex flex-col items-center text-center px-4">
-          <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight drop-shadow">
-            Ready for a new 3D model?
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-400 mt-1.5">
-            Generate 3D from an image, or upload your own model
-          </p>
-        </div>
-      )}
-
-      {/* Tripo3D-Style Clean Centered Generating Timer Under Live 3D Point Cloud */}
-      {isGenerating && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-36 z-20 flex flex-col items-center text-center px-4">
-          <div className="text-base sm:text-lg font-semibold text-white tracking-tight drop-shadow">
-            Generating... {elapsedSec}s
-          </div>
-          {genStage && (
-            <div className="text-xs text-cyan-300/90 mt-1 max-w-md truncate">
-              {genStage} ({Math.round(genProgress)}%)
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Collapsible Bottom Tripo-Style Material Pill + Action Bar */}
+      {/* Collapsible Bottom Tripo-Style Hero Copy + Material Pill + Action Bar (stacked in one flex column so text never overlaps controls) */}
       <div
         className={`absolute left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2 transition-transform duration-200 ease-out ${
           hudCollapsed ? 'bottom-2 translate-y-[calc(100%-30px)]' : 'bottom-3 translate-y-0'
         }`}
-        style={{ maxWidth: 'min(940px, 95%)' }}
+        style={{ maxWidth: 'min(960px, 96%)' }}
       >
+        {/* Ready-for-New-3D-Model Hero Copy (sits cleanly right above the shading pill) */}
+        {!modelGroup && !isGenerating && (
+          <div className="pointer-events-none flex flex-col items-center text-center px-4 mb-1">
+            <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight drop-shadow">
+              Ready for a new 3D model?
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-400 mt-1">
+              Generate 3D from an image, or upload your own model
+            </p>
+          </div>
+        )}
+
+        {/* Tripo3D-Style Clean Centered Generating Timer Under Live 3D Point Cloud */}
+        {isGenerating && (
+          <div className="pointer-events-none flex flex-col items-center text-center px-4 mb-1">
+            <div className="text-base sm:text-lg font-semibold text-white tracking-tight drop-shadow">
+              Generating... {elapsedSec}s
+            </div>
+            {genStage && (
+              <div className="text-xs text-cyan-300/90 mt-0.5 max-w-md truncate">
+                {genStage} ({Math.round(genProgress)}%)
+              </div>
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={() => setHudCollapsed((p) => !p)}
@@ -1504,8 +1508,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           {hudCollapsed ? 'Show Controls' : 'Hide Controls'}
         </button>
 
-        {/* Material & Environment Quick Orbs */}
-        <div className="flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-2xl bg-[#1a1d26]/95 border border-white/10 shadow-xl">
+        {/* Material & Environment Quick Orbs (single compact horizontal pill) */}
+        <div className="flex flex-nowrap items-center gap-2 px-3 py-1.5 rounded-2xl bg-[#131924]/95 border border-white/10 shadow-xl max-w-full overflow-x-auto">
           {referenceThumbUrl && (
             <img
               src={referenceThumbUrl}
@@ -1515,14 +1519,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             />
           )}
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             {RENDER_STYLE_ORBS.map((orb) => (
               <button
                 key={orb.id}
                 type="button"
                 onClick={() => onChangeRenderStyle(orb.id)}
                 title={`${orb.label} Shading`}
-                className={`w-6 h-6 rounded-full border-2 transition-transform hover:scale-110 ${
+                className={`w-6 h-6 rounded-full border-2 transition-transform hover:scale-110 shrink-0 ${
                   renderStyle === orb.id ? 'border-teal-400 scale-110' : 'border-white/15'
                 }`}
                 style={{ background: orb.swatch }}
@@ -1530,25 +1534,25 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             ))}
           </div>
 
-          <div className="h-4 w-px bg-white/10" />
+          <div className="h-4 w-px bg-white/10 shrink-0" />
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 shrink-0">
             {ENV_ORDER.map((env) => (
               <button
                 key={env}
                 type="button"
                 onClick={() => onChangeEnvPreset(env)}
                 title={ENV_CONFIGS[env].label}
-                className={`w-5 h-5 rounded-full bg-gradient-to-br ${ENV_CONFIGS[env].orbClass} border transition-transform hover:scale-110 ${
+                className={`w-5 h-5 rounded-full bg-gradient-to-br ${ENV_CONFIGS[env].orbClass} border transition-transform hover:scale-110 shrink-0 ${
                   envPreset === env ? 'border-teal-400 scale-110' : 'border-white/20'
                 }`}
               />
             ))}
           </div>
 
-          <div className="h-4 w-px bg-white/10 hidden md:block" />
+          <div className="h-4 w-px bg-white/10 hidden lg:block shrink-0" />
 
-          <div className="hidden md:flex items-center gap-0.5">
+          <div className="hidden lg:flex items-center gap-0.5 shrink-0">
             {CAMERA_PRESETS.map((cam) => (
               <button
                 key={cam.id}
@@ -1562,8 +1566,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
           </div>
         </div>
 
-        {/* Tripo Bottom Action Bar: Undo/Redo · 3D Print · Check Printability · Export */}
-        <div className="flex flex-wrap items-center justify-center gap-1.5 px-3 py-1.5 rounded-2xl bg-[#161922]/95 border border-white/10 shadow-2xl">
+        {/* Tripo Bottom Action Bar: Undo/Redo · Regenerate · Edit mesh · 3D Print · Check printability · Export */}
+        <div className="flex flex-nowrap items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-[#111722]/95 border border-white/10 shadow-2xl max-w-full overflow-x-auto">
           <button
             type="button"
             disabled={!canUndo}
