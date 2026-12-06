@@ -1661,7 +1661,8 @@ async function startServer() {
         tripo: Boolean(getValidSecret('TRIPO_API_KEY')),
         fal: Boolean(getValidSecret('FAL_KEY')),
         kaggle: Boolean(getValidSecret('KAGGLE_3D_URL')),
-        hf: Boolean(getValidSecret('HF_TOKEN')),
+        hf: true,
+        hfTokenConfigured: Boolean(getValidSecret('HF_TOKEN')),
       },
       hfZeroGpuCooldownSec: Math.ceil(cooldownMs / 1000),
     });
@@ -2512,7 +2513,7 @@ async function startServer() {
 
       const kaggleBaseUrl = getValidSecret('KAGGLE_3D_URL').replace(/\/+$/, '');
       const hasKaggle = Boolean(kaggleBaseUrl);
-      const hasHf = Boolean(getValidSecret('HF_TOKEN'));
+      const hasHf = true; // Public Hugging Face GPU Spaces (TRELLIS, TripoSG, Hunyuan3D-2.1) work free with or without HF_TOKEN
       const hasTripo = Boolean(getValidSecret('TRIPO_API_KEY'));
       const hasFal = Boolean(getValidSecret('FAL_KEY'));
 
@@ -2767,7 +2768,7 @@ async function startServer() {
       // 3. Hunyuan3D-2.1 (PBR textured multi-view .glb)
       // 4. Hunyuan3D-2 (standard single/multi-view .glb)
       const hfToken = getValidSecret('HF_TOKEN');
-      const hfHeaders: Record<string, string> = { Authorization: `Bearer ${hfToken}` };
+      const hfHeaders: Record<string, string> = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
 
       const hfJob: Cloud3DJob = {
         id: jobId,
@@ -2829,13 +2830,14 @@ async function startServer() {
         pickGlb: (outData: unknown[]) => string;
       }): Promise<string> => {
         hfJob.modelLabel = cfg.label;
-        type GradioConfig = { dependencies?: Array<{ id: number; api_name?: string }> };
+        type GradioConfig = { api_prefix?: string; dependencies?: Array<{ id: number; api_name?: string }> };
         const configRes = await fetch(`${cfg.base}${cfg.prefix}/config`, { headers: hfHeaders }).catch(() => null);
         const configJson: GradioConfig = configRes?.ok
           ? ((await configRes.json()) as GradioConfig)
           : await fetch(`${cfg.base}/config`, { headers: hfHeaders })
               .then((r) => (r.ok ? (r.json() as Promise<GradioConfig>) : {}))
               .catch(() => ({}));
+        const effPrefix = configJson.api_prefix || cfg.prefix;
         const dep = (configJson.dependencies ?? []).find(
           (d) => d.api_name === cfg.apiName || d.api_name === `/${cfg.apiName}`,
         );
@@ -2844,14 +2846,14 @@ async function startServer() {
         }
 
         const [frontRef, backRef, leftRef, rightRef] = await Promise.all([
-          uploadToSpace(cfg.base, cfg.prefix, parsed, 'front.png'),
-          parsedBack ? uploadToSpace(cfg.base, cfg.prefix, parsedBack, 'back.png') : Promise.resolve(null),
-          parsedLeft ? uploadToSpace(cfg.base, cfg.prefix, parsedLeft, 'left.png') : Promise.resolve(null),
-          parsedRight ? uploadToSpace(cfg.base, cfg.prefix, parsedRight, 'right.png') : Promise.resolve(null),
+          uploadToSpace(cfg.base, effPrefix, parsed, 'front.png'),
+          parsedBack ? uploadToSpace(cfg.base, effPrefix, parsedBack, 'back.png') : Promise.resolve(null),
+          parsedLeft ? uploadToSpace(cfg.base, effPrefix, parsedLeft, 'left.png') : Promise.resolve(null),
+          parsedRight ? uploadToSpace(cfg.base, effPrefix, parsedRight, 'right.png') : Promise.resolve(null),
         ]);
 
         const sessionHash = `f3d_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-        const joinRes = await fetch(`${cfg.base}${cfg.prefix}/queue/join`, {
+        const joinRes = await fetch(`${cfg.base}${effPrefix}/queue/join`, {
           method: 'POST',
           headers: { ...hfHeaders, 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2865,7 +2867,7 @@ async function startServer() {
           throw new Error(`${cfg.label} queue join failed (${joinRes.status}): ${detail.slice(0, 120)}`);
         }
 
-        const sseRes = await fetch(`${cfg.base}${cfg.prefix}/queue/data?session_hash=${sessionHash}`, {
+        const sseRes = await fetch(`${cfg.base}${effPrefix}/queue/data?session_hash=${sessionHash}`, {
           headers: hfHeaders,
         });
         if (!sseRes.ok || !sseRes.body) {
@@ -3219,13 +3221,14 @@ async function startServer() {
         if (!cfgRes.ok) throw new Error(`TRELLIS Space unavailable (${cfgRes.status}).`);
         const cfg = (await cfgRes.json()) as {
           api_prefix?: string;
-          dependencies?: Array<{ api_name?: string }>;
+          dependencies?: Array<{ id?: number; api_name?: string }>;
         };
         const prefix = cfg.api_prefix || '';
         const deps = cfg.dependencies ?? [];
         const findFn = (name: string) => {
-          const i = deps.findIndex((d) => d.api_name === name || d.api_name === `/${name}`);
-          return i >= 0 ? i : null;
+          const idx = deps.findIndex((d) => d.api_name === name || d.api_name === `/${name}`);
+          if (idx < 0) return null;
+          return typeof deps[idx].id === 'number' ? deps[idx].id! : idx;
         };
 
         const startFn = findFn('start_session');
@@ -3282,14 +3285,11 @@ async function startServer() {
 
       void (async () => {
         const errors: string[] = [];
-        const tripZeroGpuCooldown = () => {
-          hfZeroGpuCooldownUntil = Date.now() + 10 * 60 * 1000;
-          hfJob.status = 'fallback_local';
-          hfJob.progress = 25;
-          hfJob.error = undefined;
-        };
+        let zeroGpuHits = 0;
+        let totalAttempts = 0;
 
-        // 1. Try Microsoft TRELLIS Native 1024px PBR first (single-call full UV PBR textures, $0 Gemini cost!)
+        // 1. Try Microsoft TRELLIS Native 1024px PBR first (single-call full UV PBR textures, $0 cost!)
+        totalAttempts++;
         try {
           const trellisUrl = await runTrellisPbrPipeline();
           if (trellisUrl) {
@@ -3300,14 +3300,13 @@ async function startServer() {
           }
         } catch (trellisErr) {
           const msg = trellisErr instanceof Error ? trellisErr.message : String(trellisErr);
-          if (isZeroGpuQuotaError(msg)) {
-            tripZeroGpuCooldown();
-            return;
-          }
+          console.warn('[Cloud3D HF] TRELLIS attempt failed:', msg);
+          if (isZeroGpuQuotaError(msg)) zeroGpuHits++;
           errors.push(`TRELLIS: ${msg}`);
         }
 
-        // 2. Try Official VAST-AI TripoSG + PBR Texture
+        // 2. Try Official VAST-AI TripoSG + PBR Texture (open-source Tripo3D model!)
+        totalAttempts++;
         try {
           const tripoUrl = await runTripoSgPipeline();
           if (tripoUrl) {
@@ -3318,15 +3317,14 @@ async function startServer() {
           }
         } catch (tripoErr) {
           const msg = tripoErr instanceof Error ? tripoErr.message : String(tripoErr);
-          if (isZeroGpuQuotaError(msg)) {
-            tripZeroGpuCooldown();
-            return;
-          }
+          console.warn('[Cloud3D HF] TripoSG attempt failed:', msg);
+          if (isZeroGpuQuotaError(msg)) zeroGpuHits++;
           errors.push(`TripoSG: ${msg}`);
         }
 
         // 3. Try native PBR Hunyuan3D-2.1 and Hunyuan3D-2mv / Hunyuan3D-2
         for (const attempt of spaceAttempts) {
+          totalAttempts++;
           try {
             const url = await runGradioQueueSpace(attempt);
             if (url) {
@@ -3337,12 +3335,14 @@ async function startServer() {
             }
           } catch (attemptErr) {
             const msg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
-            if (isZeroGpuQuotaError(msg)) {
-              tripZeroGpuCooldown();
-              return;
-            }
+            console.warn(`[Cloud3D HF] ${attempt.label} failed:`, msg);
+            if (isZeroGpuQuotaError(msg)) zeroGpuHits++;
             errors.push(`${attempt.label}: ${msg}`);
           }
+        }
+
+        if (zeroGpuHits > 0 && zeroGpuHits >= totalAttempts) {
+          hfZeroGpuCooldownUntil = Date.now() + 5 * 60 * 1000;
         }
         hfJob.status = 'fallback_local';
         hfJob.progress = 25;

@@ -1,11 +1,14 @@
 import type { SamplePreset } from '../types/studio';
 
+const BASE = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+const assetUrl = (p: string) => `${BASE}${p.replace(/^\/+/, '')}`;
+
 export const SAMPLE_PRESETS: SamplePreset[] = [
   {
     id: 'urban_reign_fighters',
     title: 'Urban Reign — Brad Hawk & Shun Ying Lee',
     category: 'group',
-    imageUrl: '/assets/urban_reign_cutout.png',
+    imageUrl: assetUrl('assets/urban_reign_cutout.png'),
     caption: 'Group · Background-removed & cropped 2-character 3D sculpt with snakeskin PBR & butterfly leather',
     blueprint: {
       id: 'preset_urban_reign_fighters',
@@ -16,8 +19,8 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
       symmetry: 'none',
       boundingDimensionsMm: { width: 165, height: 185, depth: 112 },
       depthProfile: { frontBulge: 0.88, thicknessRatio: 0.72, silhouetteSharpness: 0.92, smoothness: 0.45 },
-      sourceImageUrl: '/assets/urban_reign_cutout.png',
-      neuralCutoutUrl: '/assets/urban_reign_cutout.png',
+      sourceImageUrl: assetUrl('assets/urban_reign_cutout.png'),
+      neuralCutoutUrl: assetUrl('assets/urban_reign_cutout.png'),
       engineUsed: 'structural',
       parts: [
         // ── FOREGROUND MALE FIGHTER (BRAD HAWK) · Front-Right (+X, +Z) ──
@@ -622,7 +625,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
     id: 'archery_bow',
     title: 'Recurve Archery Bow & Arrow',
     category: 'weapon',
-    imageUrl: '/src/assets/images/sample_archery_bow_1796133671300.jpg',
+    imageUrl: assetUrl('src/assets/images/sample_archery_bow_1796133671300.jpg'),
     caption: 'Weapon · Laminated riser, recurve limbs, bowstring, fletched arrow',
     blueprint: {
       id: 'preset_archery_bow',
@@ -632,7 +635,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
       symmetry: 'none',
       boundingDimensionsMm: { width: 780, height: 1520, depth: 85 },
       depthProfile: { frontBulge: 0.55, thicknessRatio: 0.25, silhouetteSharpness: 0.9, smoothness: 0.4 },
-      sourceImageUrl: '/src/assets/images/sample_archery_bow_1796133671300.jpg',
+      sourceImageUrl: assetUrl('src/assets/images/sample_archery_bow_1796133671300.jpg'),
       parts: [
         {
           id: 'riser_core',
@@ -867,7 +870,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
     id: 'lounge_chair',
     title: 'Mid-Century Walnut Lounge Chair',
     category: 'furniture',
-    imageUrl: '/src/assets/images/sample_lounge_chair_1796133671091.jpg',
+    imageUrl: assetUrl('src/assets/images/sample_lounge_chair_1796133671091.jpg'),
     caption: 'Furniture · Angled walnut hardwood frame and tufted saddle leather',
     blueprint: {
       id: 'preset_lounge_chair',
@@ -877,7 +880,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
       symmetry: 'bilateral_x',
       boundingDimensionsMm: { width: 740, height: 840, depth: 820 },
       depthProfile: { frontBulge: 0.85, thicknessRatio: 0.8, silhouetteSharpness: 0.75, smoothness: 0.5 },
-      sourceImageUrl: '/src/assets/images/sample_lounge_chair_1796133671091.jpg',
+      sourceImageUrl: assetUrl('src/assets/images/sample_lounge_chair_1796133671091.jpg'),
       parts: [
         {
           id: 'seat_cushion',
@@ -1016,7 +1019,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
     id: 'toy_robot',
     title: 'Mecha Unit-07 Toy Figurine',
     category: 'toy',
-    imageUrl: '/src/assets/images/sample_toy_robot_1796133671832.jpg',
+    imageUrl: assetUrl('src/assets/images/sample_toy_robot_1796133671832.jpg'),
     caption: 'Collectible Toy · Articulated armor plates, joint actuators, display base',
     blueprint: {
       id: 'preset_toy_robot',
@@ -1026,7 +1029,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
       symmetry: 'bilateral_x',
       boundingDimensionsMm: { width: 115, height: 185, depth: 75 },
       depthProfile: { frontBulge: 0.85, thicknessRatio: 0.58, silhouetteSharpness: 0.85, smoothness: 0.35 },
-      sourceImageUrl: '/src/assets/images/sample_toy_robot_1796133671832.jpg',
+      sourceImageUrl: assetUrl('src/assets/images/sample_toy_robot_1796133671832.jpg'),
       parts: [
         {
           id: 'base_stand',
@@ -1235,7 +1238,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
     id: 'standing_person',
     title: 'Alpine Hiker Character',
     category: 'person',
-    imageUrl: '/src/assets/images/sample_standing_person_1796133672257.jpg',
+    imageUrl: assetUrl('src/assets/images/sample_standing_person_1796133672257.jpg'),
     caption: 'Real-Life Person · Full human proportions, jacket, pack, trekking pole',
     blueprint: {
       id: 'preset_standing_person',
@@ -1245,7 +1248,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
       symmetry: 'bilateral_x',
       boundingDimensionsMm: { width: 520, height: 1720, depth: 360 },
       depthProfile: { frontBulge: 0.88, thicknessRatio: 0.65, silhouetteSharpness: 0.8, smoothness: 0.6 },
-      sourceImageUrl: '/src/assets/images/sample_standing_person_1796133672257.jpg',
+      sourceImageUrl: assetUrl('src/assets/images/sample_standing_person_1796133672257.jpg'),
       parts: [
         {
           id: 'head',
@@ -1422,7 +1425,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
     id: 'vintage_camera',
     title: 'Classic M3 Rangefinder Camera',
     category: 'object',
-    imageUrl: '/src/assets/images/sample_vintage_camera_1796133672164.jpg',
+    imageUrl: assetUrl('src/assets/images/sample_vintage_camera_1796133672164.jpg'),
     caption: 'Hardware Object · Brushed silver chassis, vulcanite grip, brass lens barrel',
     blueprint: {
       id: 'preset_vintage_camera',
@@ -1432,7 +1435,7 @@ export const SAMPLE_PRESETS: SamplePreset[] = [
       symmetry: 'none',
       boundingDimensionsMm: { width: 138, height: 77, depth: 68 },
       depthProfile: { frontBulge: 0.82, thicknessRatio: 0.7, silhouetteSharpness: 0.92, smoothness: 0.3 },
-      sourceImageUrl: '/src/assets/images/sample_vintage_camera_1796133672164.jpg',
+      sourceImageUrl: assetUrl('src/assets/images/sample_vintage_camera_1796133672164.jpg'),
       parts: [
         {
           id: 'body_leather',

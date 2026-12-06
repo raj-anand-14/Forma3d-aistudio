@@ -222,6 +222,7 @@ export interface ServerCapabilities {
     fal: boolean;
     kaggle: boolean;
     hf: boolean;
+    hfTokenConfigured?: boolean;
   };
   hfZeroGpuCooldownSec?: number;
 }

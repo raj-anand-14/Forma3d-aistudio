@@ -134,6 +134,39 @@ async function urlToDataUrl(url: string): Promise<string> {
   return fileToResizedDataUrl(file, 1024);
 }
 
+async function safeJsonResponse<T = any>(res: Response): Promise<T | null> {
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) return null;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function mirrorDataUrlInBrowser(dataUrl: string): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.width;
+      c.height = img.height;
+      const ctx = c.getContext('2d');
+      if (!ctx) {
+        resolve(dataUrl);
+        return;
+      }
+      ctx.translate(c.width, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(img, 0, 0);
+      resolve(c.toDataURL('image/png'));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 const RAIL_ITEMS: Array<{ id: StudioToolTab; label: string; icon: typeof Box }> = [
   { id: 'model', label: 'Model', icon: Box },
   { id: 'image', label: 'Image', icon: ImageIcon },
@@ -266,18 +299,17 @@ export default function App() {
   const refreshCapabilities = useCallback(async () => {
     try {
       const r = await fetch('/api/capabilities');
-      const d = (await r.json()) as ServerCapabilities;
-      setCapabilities(d);
-      setApiReady(Boolean(d.geminiReady));
-    } catch {
-      try {
-        const r = await fetch('/api/health');
-        const d = await r.json();
-        setApiReady(Boolean(d.apiKeyConfigured));
-      } catch {
-        setApiReady(false);
+      const d = r.ok ? await safeJsonResponse<ServerCapabilities>(r) : null;
+      if (d) {
+        setCapabilities(d);
+        setApiReady(Boolean(d.geminiReady));
+        return;
       }
+    } catch {
+      // Static hosting mode (e.g. GitHub Pages)
     }
+    setCapabilities(null);
+    setApiReady(false);
   }, []);
 
   useEffect(() => {
@@ -614,7 +646,29 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dataUrl: payloadUrl }),
       });
-      const data = await res.json();
+      const data = await safeJsonResponse<{ recognition?: ImageRecognitionResult; error?: string }>(res);
+      if (!data) {
+        // Static browser-only fallback (e.g. GitHub Pages)
+        const browserRec: ImageRecognitionResult = {
+          subjectName: 'Uploaded 3D Subject',
+          category: 'object',
+          subjectClass: 'Browser Studio Cutout',
+          recognitionSource: 'local_clip',
+          modelUsed: 'browser-client',
+          recognizedElements: ['Client-Side Cutout', 'WebGL 3D SDF'],
+          foregroundDescription:
+            'Running in static browser mode (GitHub Pages). Run Forma3D locally for CLIP neural recognition & free TRELLIS/TripoSG GPU 3D diffusion.',
+          hasBusyBackground: false,
+          subjectBbox: [40, 40, 960, 960],
+          foregroundPolygons: [],
+          depthLayers: [],
+          bgHintColors: ['#ffffff'],
+          fgHintColors: ['#444444'],
+        };
+        setRecognition(browserRec);
+        setImgSettings((s) => ({ ...s, aiRecognition: browserRec }));
+        return;
+      }
       if (!res.ok || !data.recognition) {
         throw new Error(String(data.error || `Recognition failed (${res.status})`));
       }
@@ -650,7 +704,11 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ dataUrl: payloadUrl }),
         });
-        const data = await res.json();
+        const data = await safeJsonResponse<{ cutoutDataUrl?: string; autoCropRect?: CropRect; error?: string }>(res);
+        if (!data) {
+          // Static browser mode: silently fall back to built-in canvas Color Flood cutout
+          return null;
+        }
         if (!res.ok || !data.cutoutDataUrl) {
           throw new Error(String(data.error || `Background removal failed (${res.status})`));
         }
@@ -901,18 +959,50 @@ export default function App() {
           }),
         });
 
-        const data = await res.json();
+        const data = await safeJsonResponse<{
+          views?: Record<
+            string,
+            {
+              rawDataUrl?: string;
+              cutoutDataUrl?: string;
+              source?: 'ai_synthesized' | 'local_estimated';
+              modelUsed?: string;
+              error?: string;
+            }
+          >;
+          fallbackNotice?: string;
+          error?: string;
+        }>(res);
+
+        if (!data && frontForSynth) {
+          // Static GitHub Pages browser fallback
+          const mirrored = await mirrorDataUrlInBrowser(frontForSynth);
+          const resolved: Partial<Record<'back' | 'left' | 'right', string>> = {};
+          setSynthNotice(
+            'Static GitHub Pages mode: using browser turnaround preview. Run locally (npm run dev) for full Depth-Anything-V2 & free TRELLIS/TripoSG GPU 3D.',
+          );
+          setTurnaround((prev) => {
+            const next = { ...prev };
+            for (const a of angles) {
+              const imgUrl = a === 'back' ? mirrored : frontForSynth;
+              resolved[a] = imgUrl;
+              next[a] = {
+                rawUrl: imgUrl,
+                cutoutUrl: imgUrl,
+                depthUrl: null,
+                status: 'ready',
+                source: 'local_estimated',
+                modelUsed: 'browser-preview',
+                error: null,
+              };
+            }
+            return next;
+          });
+          return resolved;
+        }
+
         setSynthNotice(data?.fallbackNotice ? String(data.fallbackNotice) : null);
-        const returnedViews = (data?.views ?? {}) as Record<
-          string,
-          {
-            rawDataUrl?: string;
-            cutoutDataUrl?: string;
-            source?: 'ai_synthesized' | 'local_estimated';
-            modelUsed?: string;
-            error?: string;
-          }
-        >;
+        const returnedViews = data?.views ?? {};
 
         const resolvedCutouts: Partial<Record<'back' | 'left' | 'right', string>> = {};
 
@@ -1562,8 +1652,8 @@ export default function App() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ dataUrl: imgUrl }),
             });
-            const dJson = await dRes.json();
-            return dRes.ok && dJson.depthMapDataUrl ? String(dJson.depthMapDataUrl) : null;
+            const dJson = await safeJsonResponse<{ depthMapDataUrl?: string }>(dRes);
+            return dRes.ok && dJson?.depthMapDataUrl ? String(dJson.depthMapDataUrl) : null;
           } catch {
             return null;
           }
