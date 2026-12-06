@@ -310,14 +310,24 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
                     <span className="font-semibold text-cyan-200">
                       Free Google Colab / Kaggle GPU Worker (Hunyuan3D-2 PBR)
                     </span>
-                    <a
-                      href={notebookUrl}
-                      download="forma3d_gpu_worker.ipynb"
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-100 text-[11px] font-semibold transition-colors"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Download Notebook (.ipynb)
-                    </a>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <a
+                        href="https://colab.research.google.com/github/raj-anand-14/Forma3d-aistudio/blob/main/public/notebooks/forma3d_gpu_worker.ipynb"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 text-[11px] font-semibold transition-colors"
+                      >
+                        Open in Google Colab ↗
+                      </a>
+                      <a
+                        href={notebookUrl}
+                        download="forma3d_gpu_worker.ipynb"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-100 text-[11px] font-semibold transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download .ipynb
+                      </a>
+                    </div>
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
                     Open in <strong>Google Colab</strong> (Runtime → T4 GPU, no phone needed) or <strong>Kaggle</strong> (T4×2 + Internet), click <strong>Run All</strong>, and paste the printed <code className="text-cyan-300">trycloudflare.com</code> URL below. Auto-stops after 15m idle.
