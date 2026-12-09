@@ -1,3 +1,6 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import type { CropRect, DepthLayerRegion, DetectedSceneSubject, ImageRecognitionResult, QualityTier } from '../types/studio';
 
 const LOCAL_CLIP_MODEL = 'Xenova/clip-vit-base-patch32';
@@ -1735,10 +1738,233 @@ export async function synthesizeBrowserTurnaroundCutouts(
 }
 
 /**
+ * Normal-aware color projection (from Forma3D Studio HTML):
+ * Projects front cutout colors onto front-facing normals only (smoothstep -0.10..+0.35),
+ * and synthesizes clean non-skin hair/garment tones for the sides & back so eyes/mouth/hands never bleed onto the rear.
+ */
+export async function projectCutoutColorsOntoGlb(
+  glbArrayBuffer: ArrayBuffer,
+  cutoutDataUrl: string,
+  options: { yawDeg?: number; flipX?: boolean } = {},
+): Promise<ArrayBuffer> {
+  const yawDeg = options.yawDeg ?? 0;
+  const flipX = options.flipX ?? false;
+
+  const img = await loadImageElement(cutoutDataUrl);
+  const targetSize = 518;
+  const cnv = document.createElement('canvas');
+  cnv.width = targetSize;
+  cnv.height = targetSize;
+  const cctx = cnv.getContext('2d', { willReadFrequently: true })!;
+  cctx.drawImage(img, 0, 0, targetSize, targetSize);
+  const rawPx = cctx.getImageData(0, 0, targetSize, targetSize).data;
+
+  // Tightly normalize cutout inside 518x518 with 1.15x padding
+  let xMin = targetSize, yMin = targetSize, xMax = 0, yMax = 0, found = false;
+  for (let y = 0; y < targetSize; y++) {
+    for (let x = 0; x < targetSize; x++) {
+      if (rawPx[(y * targetSize + x) * 4 + 3] >= 180) {
+        if (x < xMin) xMin = x;
+        if (x > xMax) xMax = x;
+        if (y < yMin) yMin = y;
+        if (y > yMax) yMax = y;
+        found = true;
+      }
+    }
+  }
+  const normCanvas = document.createElement('canvas');
+  normCanvas.width = targetSize;
+  normCanvas.height = targetSize;
+  const nctx = normCanvas.getContext('2d', { willReadFrequently: true })!;
+  let bounds = { xMin: 0, yMin: 0, xMax: targetSize - 1, yMax: targetSize - 1 };
+  if (found && xMax > xMin && yMax > yMin) {
+    const objW = xMax - xMin;
+    const objH = yMax - yMin;
+    const side = Math.max(objW, objH) * 1.15;
+    const scale = targetSize / side;
+    const drawW = objW * scale;
+    const drawH = objH * scale;
+    const dx = (targetSize - drawW) / 2;
+    const dy = (targetSize - drawH) / 2;
+    nctx.drawImage(cnv, xMin, yMin, objW, objH, dx, dy, drawW, drawH);
+    bounds = {
+      xMin: Math.max(0, Math.floor(dx)),
+      yMin: Math.max(0, Math.floor(dy)),
+      xMax: Math.min(targetSize - 1, Math.ceil(dx + drawW)),
+      yMax: Math.min(targetSize - 1, Math.ceil(dy + drawH)),
+    };
+  } else {
+    nctx.drawImage(cnv, 0, 0);
+  }
+
+  const pixels = nctx.getImageData(0, 0, targetSize, targetSize).data;
+  const W = targetSize;
+  const H = targetSize;
+
+  const loader = new GLTFLoader();
+  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    loader.parse(glbArrayBuffer, '', resolve as (g: unknown) => void, reject);
+  });
+  gltf.scene.updateMatrixWorld(true);
+
+  const yawRad = (yawDeg * Math.PI) / 180;
+  const cosY = Math.cos(yawRad);
+  const sinY = Math.sin(yawRad);
+
+  let minRx = Infinity, maxRx = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  const tmpPos = new THREE.Vector3();
+
+  gltf.scene.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh) || !obj.geometry?.attributes?.position) return;
+    const posAttr = obj.geometry.attributes.position;
+    for (let i = 0; i < posAttr.count; i++) {
+      tmpPos.fromBufferAttribute(posAttr, i).applyMatrix4(obj.matrixWorld);
+      const rx = tmpPos.x * cosY - tmpPos.z * sinY;
+      if (rx < minRx) minRx = rx;
+      if (rx > maxRx) maxRx = rx;
+      if (tmpPos.y < minY) minY = tmpPos.y;
+      if (tmpPos.y > maxY) maxY = tmpPos.y;
+    }
+  });
+
+  const spanRx = maxRx - minRx;
+  const spanY = maxY - minY;
+  if (!isFinite(spanRx) || spanRx === 0 || spanY === 0) return glbArrayBuffer;
+
+  const rawRowBack: Array<[number, number, number]> = new Array(H);
+  let fallbackTone: [number, number, number] = [55, 55, 65];
+  for (let y = 0; y < H; y++) {
+    let sumR = 0, sumG = 0, sumB = 0, sumW = 0;
+    let allR = 0, allG = 0, allB = 0, allCount = 0;
+    for (let x = 0; x < W; x++) {
+      const idx = (y * W + x) * 4;
+      if (pixels[idx + 3] < 200) continue;
+      const r = pixels[idx], g = pixels[idx + 1], b = pixels[idx + 2];
+      allR += r; allG += g; allB += b; allCount++;
+      const isSkin = r > 105 && g > 65 && b > 45 && r - b > 22 && r >= g;
+      const weight = isSkin ? 0.08 : 1.0;
+      sumR += r * weight;
+      sumG += g * weight;
+      sumB += b * weight;
+      sumW += weight;
+    }
+    if (sumW > 0.5) {
+      fallbackTone = [sumR / sumW, sumG / sumW, sumB / sumW];
+      rawRowBack[y] = fallbackTone;
+    } else if (allCount > 0) {
+      fallbackTone = [allR / allCount, allG / allCount, allB / allCount];
+      rawRowBack[y] = fallbackTone;
+    } else {
+      rawRowBack[y] = fallbackTone;
+    }
+  }
+
+  const rowBackRGB: Array<[number, number, number]> = new Array(H);
+  for (let y = 0; y < H; y++) {
+    let sr = 0, sg = 0, sb = 0, c = 0;
+    for (let dy = -5; dy <= 5; dy++) {
+      const ny = Math.max(0, Math.min(H - 1, y + dy));
+      sr += rawRowBack[ny][0];
+      sg += rawRowBack[ny][1];
+      sb += rawRowBack[ny][2];
+      c++;
+    }
+    rowBackRGB[y] = [sr / c, sg / c, sb / c];
+  }
+
+  const sampleNearestOpaqueRGB = (px: number, py: number): [number, number, number] => {
+    const cx = Math.max(0, Math.min(W - 1, px));
+    const cy = Math.max(0, Math.min(H - 1, py));
+    const idx0 = (cy * W + cx) * 4;
+    if (pixels[idx0 + 3] >= 180) {
+      return [pixels[idx0], pixels[idx0 + 1], pixels[idx0 + 2]];
+    }
+    for (let r = 1; r <= 18; r++) {
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+          const idx = (ny * W + nx) * 4;
+          if (pixels[idx + 3] >= 180) {
+            return [pixels[idx], pixels[idx + 1], pixels[idx + 2]];
+          }
+        }
+      }
+    }
+    return rowBackRGB[cy];
+  };
+
+  const bWidth = Math.max(1, bounds.xMax - bounds.xMin);
+  const bHeight = Math.max(1, bounds.yMax - bounds.yMin);
+  const tmpNorm = new THREE.Vector3();
+  const frontColor = new THREE.Color();
+  const backColor = new THREE.Color();
+
+  gltf.scene.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh) || !obj.geometry?.attributes?.position) return;
+    const geo = obj.geometry;
+    const posAttr = geo.attributes.position;
+    if (!geo.attributes.normal) geo.computeVertexNormals();
+    const normAttr = geo.attributes.normal;
+
+    const colors = new Float32Array(posAttr.count * 3);
+    for (let i = 0; i < posAttr.count; i++) {
+      tmpPos.fromBufferAttribute(posAttr, i).applyMatrix4(obj.matrixWorld);
+      tmpNorm.fromBufferAttribute(normAttr, i).transformDirection(obj.matrixWorld).normalize();
+
+      const rx = tmpPos.x * cosY - tmpPos.z * sinY;
+      const rnz = tmpNorm.x * sinY + tmpNorm.z * cosY;
+
+      let u = (rx - minRx) / spanRx;
+      if (flipX) u = 1.0 - u;
+      const v = 1.0 - (tmpPos.y - minY) / spanY;
+
+      const px = Math.round(bounds.xMin + u * bWidth);
+      const py = Math.max(0, Math.min(H - 1, Math.round(bounds.yMin + v * bHeight)));
+
+      const [fr, fg, fb] = sampleNearestOpaqueRGB(px, py);
+      const [br, bg, bb] = rowBackRGB[py];
+
+      frontColor.setRGB(fr / 255, fg / 255, fb / 255, THREE.SRGBColorSpace);
+      backColor.setRGB(br / 255, bg / 255, bb / 255, THREE.SRGBColorSpace).multiplyScalar(0.86);
+
+      const frontWeight = THREE.MathUtils.smoothstep(rnz, -0.10, 0.35);
+      backColor.lerp(frontColor, frontWeight);
+
+      colors[i * 3] = backColor.r;
+      colors[i * 3 + 1] = backColor.g;
+      colors[i * 3 + 2] = backColor.b;
+    }
+
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    obj.material = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.65,
+      metalness: 0.05,
+    });
+  });
+
+  const exporter = new GLTFExporter();
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    exporter.parse(
+      gltf.scene,
+      (result) => resolve(result as ArrayBuffer),
+      (err) => reject(err),
+      { binary: true },
+    );
+  });
+}
+
+/**
  * Direct-from-browser FREE Hugging Face GPU 3D Diffusion:
- * 1. Microsoft TRELLIS Native PBR (1024-2048px UV PBR .GLB)
- * 2. VAST-AI TripoSG + PBR (open-source Tripo3D foundation model, up to 200K faces!)
- * 3. Tencent Hunyuan3D-2.1 PBR (384 octree .GLB)
+ * 0. Connected Google Colab / Kaggle GPU Worker
+ * 1. Tencent Hunyuan3D-2mini-Turbo (Fast Native PBR)
+ * 2. Microsoft TRELLIS Native PBR (1024-1536px UV PBR .GLB)
+ * 3. VAST-AI TripoSG + PBR (open-source Tripo3D foundation model)
+ * 4. Tencent Hunyuan3D-2.1 & Hunyuan3D-2 (/generation_all PBR -> lightweight /shape_generation + Normal-Aware Color Projection)
  */
 export async function runBrowserFreeHf3D(params: {
   frontDataUrl: string;
@@ -1837,7 +2063,7 @@ export async function runBrowserFreeHf3D(params: {
         base,
         prefix,
         genFn,
-        [cleanArg, [], false, numSeed, 7.5, ssSteps, 3.0, slatSteps, 'stochastic', simplify, texSize],
+        [cleanArg, [], numSeed, 7.5, ssSteps, 3.0, slatSteps, 'stochastic', simplify, texSize],
         sessionHash,
         headers,
         label,
@@ -1928,46 +2154,121 @@ export async function runBrowserFreeHf3D(params: {
       errors.push(`TripoSG (${attempt.label}): ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // 3. Tencent Hunyuan3D-2.1 & Hunyuan3D-2 PBR
-    for (const [base, label] of [
-      ['https://tencent-hunyuan3d-2-1.hf.space', 'Hunyuan3D-2.1 PBR (Free GPU)'],
-      ['https://tencent-hunyuan3d-2.hf.space', 'Hunyuan3D-2 PBR (Free GPU)'],
-    ] as const) {
+    // 3. Tencent Hunyuan3D-2mini-Turbo, Hunyuan3D-2.1 & Hunyuan3D-2
+    // First tries native PBR (/generation_all), then lightweight /shape_generation + Normal-Aware Color Projection!
+    const hySpaces: Array<{
+      base: string;
+      label: string;
+      hasCaption: boolean;
+      endpoints: Array<{ ep: string; needsProjection: boolean }>;
+    }> = [
+      {
+        base: 'https://tencent-hunyuan3d-2mini-turbo.hf.space',
+        label: 'Hunyuan3D-2mini-Turbo PBR (Free GPU)',
+        hasCaption: false,
+        endpoints: [{ ep: 'generation_all', needsProjection: false }],
+      },
+      {
+        base: 'https://tencent-hunyuan3d-2-1.hf.space',
+        label: 'Hunyuan3D-2.1 (Free GPU)',
+        hasCaption: false,
+        endpoints: [
+          { ep: 'generation_all', needsProjection: false },
+          { ep: 'shape_generation', needsProjection: true },
+        ],
+      },
+      {
+        base: 'https://tencent-hunyuan3d-2.hf.space',
+        label: 'Hunyuan3D-2 (Free GPU)',
+        hasCaption: true,
+        endpoints: [
+          { ep: 'generation_all', needsProjection: false },
+          { ep: 'shape_generation', needsProjection: true },
+        ],
+      },
+    ];
+
+    for (const sp of hySpaces) {
+      let cfg: { api_prefix?: string; dependencies?: Array<{ id?: number; api_name?: string }> } | null = null;
+      let frontRef: GradioFileRef | null = null;
       try {
-        onProgress?.(32, `Stage 2/4 · Connecting to ${label}...`);
-        const cfg = (await fetch(`${base}/config`, { headers }).then((r) => r.json())) as {
+        onProgress?.(32, `Stage 2/4 · Connecting to ${sp.label}...`);
+        const cfgRes = await fetch(`${sp.base}/config`, { headers });
+        if (!cfgRes.ok) throw new Error(`HTTP ${cfgRes.status}`);
+        cfg = (await cfgRes.json()) as {
           api_prefix?: string;
           dependencies?: Array<{ id?: number; api_name?: string }>;
         };
-        const prefix = cfg.api_prefix || '';
-        const dep = (cfg.dependencies ?? []).find(
-          (d) => d.api_name === 'generation_all' || d.api_name === '/generation_all',
-        );
-        if (!dep || typeof dep.id !== 'number') throw new Error(`${label} endpoint not found`);
-
-        const frontRef = await uploadFile(base, prefix);
-        const sessionHash = `f3d_bhy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-        const octree = qualityTier === 'cinema' ? 320 : 256;
-        const steps = qualityTier === 'fast' ? 20 : 28;
-        const out = await runSpaceGradioStep(
-          base,
-          prefix,
-          dep.id,
-          [null, frontRef, null, null, null, null, steps, 5.0, numSeed, octree, true, 8000, false],
-          sessionHash,
-          headers,
-          label,
-          onProgress,
-        );
-        const glbUrl =
-          extractGlbUrl(base, prefix, out[1]) ||
-          extractGlbUrl(base, prefix, out[0]) ||
-          extractGlbUrl(base, prefix, out);
-        if (!glbUrl) throw new Error(`${label} returned no GLB`);
-        onProgress?.(95, `Stage 4/4 · Finalizing ${label} .GLB...`);
-        return { glbBlobUrl: await fetchAsBlobUrl(glbUrl), providerLabel: label };
       } catch (err) {
-        errors.push(`${label} (${attempt.label}): ${err instanceof Error ? err.message : String(err)}`);
+        errors.push(`${sp.label} (${attempt.label}): ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+      const prefix = cfg.api_prefix || '';
+
+      for (const mode of sp.endpoints) {
+        try {
+          const dep = (cfg.dependencies ?? []).find(
+            (d) => d.api_name === mode.ep || d.api_name === `/${mode.ep}`,
+          );
+          if (!dep || typeof dep.id !== 'number') continue;
+
+          if (!frontRef) frontRef = await uploadFile(sp.base, prefix);
+          const sessionHash = `f3d_bhy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          const octree = mode.needsProjection ? 256 : qualityTier === 'cinema' ? 320 : 256;
+          const steps = mode.needsProjection ? 20 : qualityTier === 'fast' ? 20 : 28;
+          const baseArgs = [
+            frontRef,
+            null,
+            null,
+            null,
+            null,
+            steps,
+            5.0,
+            numSeed,
+            octree,
+            true,
+            8000,
+            false,
+          ];
+          const args = sp.hasCaption ? [null, ...baseArgs] : baseArgs;
+
+          if (mode.needsProjection) {
+            onProgress?.(46, `Stage 3/4 · ${sp.label} fast shape + normal-aware coloring...`);
+          }
+          const out = await runSpaceGradioStep(
+            sp.base,
+            prefix,
+            dep.id,
+            args,
+            sessionHash,
+            headers,
+            sp.label,
+            onProgress,
+          );
+          const glbUrl =
+            extractGlbUrl(sp.base, prefix, out[1]) ||
+            extractGlbUrl(sp.base, prefix, out[0]) ||
+            extractGlbUrl(sp.base, prefix, out);
+          if (!glbUrl) throw new Error(`${sp.label} returned no GLB`);
+
+          if (mode.needsProjection) {
+            onProgress?.(88, 'Stage 4/4 · Applying normal-aware cutout colors in browser...');
+            const r = await fetch(glbUrl, { headers });
+            if (!r.ok) throw new Error(`Failed to fetch GLB (${r.status})`);
+            const rawBuf = await r.arrayBuffer();
+            const coloredBuf = await projectCutoutColorsOntoGlb(rawBuf, frontDataUrl, { yawDeg: 0, flipX: false });
+            const coloredBlob = new Blob([coloredBuf], { type: 'model/gltf-binary' });
+            return {
+              glbBlobUrl: URL.createObjectURL(coloredBlob),
+              providerLabel: `${sp.label} + Normal-Aware Color`,
+            };
+          }
+
+          onProgress?.(95, `Stage 4/4 · Finalizing ${sp.label} .GLB...`);
+          return { glbBlobUrl: await fetchAsBlobUrl(glbUrl), providerLabel: `${sp.label} PBR` };
+        } catch (err) {
+          errors.push(`${sp.label}/${mode.ep} (${attempt.label}): ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
   }
