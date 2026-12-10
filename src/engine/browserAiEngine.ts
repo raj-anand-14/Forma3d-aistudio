@@ -174,6 +174,7 @@ export async function runBrowserWorkerSynthesizeViews(params: {
   recognition?: ImageRecognitionResult | null;
   prompt?: string;
   seed?: number;
+  preIsolatedSubjects?: Array<{ subj: DetectedSceneSubject; cutoutUrl: string }>;
 }): Promise<{
   views: Partial<Record<'back' | 'left' | 'right', string>>;
   source: 'ai_synthesized';
@@ -189,9 +190,12 @@ export async function runBrowserWorkerSynthesizeViews(params: {
   const seed = Number.isFinite(params.seed) ? Number(params.seed) : 42;
   const subjects = params.recognition?.detectedSubjects ?? [];
 
-  if (subjects.length >= 2) {
+  if (subjects.length >= 2 || (params.preIsolatedSubjects?.length ?? 0) >= 2) {
     try {
-      const isolated = await runBrowserWorkerIsolateCharacters(params.frontDataUrl, subjects, seed);
+      const isolated =
+        (params.preIsolatedSubjects?.length ?? 0) >= 2
+          ? params.preIsolatedSubjects!
+          : await runBrowserWorkerIsolateCharacters(params.frontDataUrl, subjects, seed);
       if (isolated.length >= 2) {
         const perChar: Array<Partial<Record<'back' | 'left' | 'right', string>>> = [];
         let modelUsed = 'Qwen-Image-Edit (Colab Pro Isolated)';
@@ -513,6 +517,233 @@ export async function isolateBrowserSubjects(
     );
     return { subj, cutoutUrl: outCv.toDataURL('image/png') };
   });
+}
+
+export interface PersonAssignmentMap {
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray;
+  labels: Uint8Array;
+  subjects: DetectedSceneSubject[];
+}
+
+export async function computePersonAssignmentMap(
+  cutoutDataUrl: string,
+  detectedSubjects: DetectedSceneSubject[] = [],
+): Promise<PersonAssignmentMap> {
+  const img = await loadImageElement(cutoutDataUrl);
+  const w = img.width;
+  const h = img.height;
+  const cv = document.createElement('canvas');
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(img, 0, 0);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (rgba[(y * w + x) * 4 + 3] >= 60) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX <= minX || maxY <= minY) {
+    minX = 0; minY = 0; maxX = w - 1; maxY = h - 1;
+  }
+  const bw = maxX - minX + 1;
+
+  const subjects: DetectedSceneSubject[] =
+    detectedSubjects.length >= 2
+      ? [...detectedSubjects].slice(0, 3).sort((a, b) => (a.xOffset ?? 0) - (b.xOffset ?? 0))
+      : [
+          {
+            id: 'person_1',
+            name: 'Person 1',
+            role: 'foreground subject',
+            depthLayer: 'foreground',
+            bbox: [0, Math.round((minX / w) * 1000), 1000, Math.round(((minX + bw * 0.55) / w) * 1000)],
+            xOffset: -0.25,
+            zOffset: 0.1,
+            relativeScale: 1,
+          },
+          {
+            id: 'person_2',
+            name: 'Person 2',
+            role: 'midground subject',
+            depthLayer: 'midground',
+            bbox: [0, Math.round(((minX + bw * 0.45) / w) * 1000), 1000, Math.round((maxX / w) * 1000)],
+            xOffset: 0.25,
+            zOffset: -0.1,
+            relativeScale: 1,
+          },
+        ];
+
+  let depthGrid: Uint8Array | null = null;
+  let dw = 0, dh = 0;
+  try {
+    const dOut = await runBrowserDepthMap(cutoutDataUrl);
+    depthGrid = dOut.depthGrid;
+    dw = dOut.width;
+    dh = dOut.height;
+  } catch {
+    depthGrid = null;
+  }
+
+  const rects = subjects.map((subj, idx) => {
+    const b = subj.bbox;
+    if (Array.isArray(b) && b.length === 4 && b[2] > b[0] && b[3] > b[1]) {
+      const scale = Math.max(b[0], b[1], b[2], b[3]) > 1.5 ? 1000 : 1;
+      const y0 = Math.max(0, Math.floor((b[0] / scale) * h));
+      const x0 = Math.max(0, Math.floor((b[1] / scale) * w));
+      const y1 = Math.min(h - 1, Math.ceil((b[2] / scale) * h));
+      const x1 = Math.min(w - 1, Math.ceil((b[3] / scale) * w));
+      if (x1 - x0 >= 24 && y1 - y0 >= 24) return { x0, y0, x1, y1 };
+    }
+    const n = subjects.length;
+    const x0 = Math.max(0, Math.round(minX + (idx / n) * bw));
+    const x1 = Math.min(w - 1, Math.round(minX + ((idx + 1) / n) * bw));
+    return { x0, y0: minY, x1, y1: maxY };
+  });
+
+  const meanDepths = rects.map((r, idx) => {
+    if (!depthGrid || dw <= 0 || dh <= 0) return 128;
+    let sum = 0, cnt = 0;
+    for (let y = r.y0; y <= r.y1; y += 2) {
+      const dy = Math.min(dh - 1, Math.floor((y / h) * dh));
+      for (let x = r.x0; x <= r.x1; x += 2) {
+        if (rgba[(y * w + x) * 4 + 3] < 120) continue;
+        const inOther = rects.some((o, oi) => oi !== idx && x >= o.x0 && x <= o.x1 && y >= o.y0 && y <= o.y1);
+        if (inOther) continue;
+        const dx = Math.min(dw - 1, Math.floor((x / w) * dw));
+        sum += depthGrid[dy * dw + dx];
+        cnt++;
+      }
+    }
+    return cnt > 20 ? sum / cnt : 128;
+  });
+
+  const labels = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const dy = depthGrid && dh > 0 ? Math.min(dh - 1, Math.floor((y / h) * dh)) : 0;
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (rgba[idx * 4 + 3] < 40) continue;
+      const candidates: number[] = [];
+      for (let s = 0; s < rects.length; s++) {
+        const r = rects[s];
+        if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) candidates.push(s);
+      }
+      if (candidates.length === 1) {
+        labels[idx] = candidates[0] + 1;
+      } else if (candidates.length > 1) {
+        const dVal = depthGrid && dw > 0 ? depthGrid[dy * dw + Math.min(dw - 1, Math.floor((x / w) * dw))] : 128;
+        let bestS = candidates[0];
+        let bestDist = Math.abs(dVal - meanDepths[bestS]);
+        for (let k = 1; k < candidates.length; k++) {
+          const s = candidates[k];
+          const dist = Math.abs(dVal - meanDepths[s]);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestS = s;
+          }
+        }
+        labels[idx] = bestS + 1;
+      } else {
+        // Nearest subject center fallback for stray edge pixels
+        let bestS = 0;
+        let bestD2 = Infinity;
+        for (let s = 0; s < rects.length; s++) {
+          const r = rects[s];
+          const cx = (r.x0 + r.x1) * 0.5;
+          const cy = (r.y0 + r.y1) * 0.5;
+          const d2 = (x - cx) ** 2 + (y - cy) ** 2;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestS = s;
+          }
+        }
+        labels[idx] = bestS + 1;
+      }
+    }
+  }
+
+  return { width: w, height: h, rgba, labels, subjects };
+}
+
+export function buildCutoutsFromPersonMap(
+  map: PersonAssignmentMap,
+): Array<{ subj: DetectedSceneSubject; cutoutUrl: string }> {
+  const { width: w, height: h, rgba, labels, subjects } = map;
+  return subjects
+    .map((subj, idx) => {
+      const targetLabel = idx + 1;
+      let tMinX = w, tMinY = h, tMaxX = -1, tMaxY = -1;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          if (labels[i] === targetLabel && rgba[i * 4 + 3] >= 40) {
+            if (x < tMinX) tMinX = x;
+            if (x > tMaxX) tMaxX = x;
+            if (y < tMinY) tMinY = y;
+            if (y > tMaxY) tMaxY = y;
+          }
+        }
+      }
+      if (tMaxX < tMinX || tMaxY < tMinY) return null;
+
+      const cw = tMaxX - tMinX + 1;
+      const ch = tMaxY - tMinY + 1;
+      const tmp = document.createElement('canvas');
+      tmp.width = cw;
+      tmp.height = ch;
+      const tctx = tmp.getContext('2d')!;
+      const imgData = tctx.createImageData(cw, ch);
+      const dst = imgData.data;
+      for (let yy = 0; yy < ch; yy++) {
+        const sy = tMinY + yy;
+        for (let xx = 0; xx < cw; xx++) {
+          const sx = tMinX + xx;
+          const si = sy * w + sx;
+          const dp = (yy * cw + xx) * 4;
+          if (labels[si] === targetLabel && rgba[si * 4 + 3] >= 40) {
+            dst[dp] = rgba[si * 4];
+            dst[dp + 1] = rgba[si * 4 + 1];
+            dst[dp + 2] = rgba[si * 4 + 2];
+            dst[dp + 3] = rgba[si * 4 + 3];
+          }
+        }
+      }
+      tctx.putImageData(imgData, 0, 0);
+
+      const outSize = 768;
+      const outCv = document.createElement('canvas');
+      outCv.width = outSize;
+      outCv.height = outSize;
+      const octx = outCv.getContext('2d')!;
+      const pad = Math.round(outSize * 0.08);
+      const avail = outSize - pad * 2;
+      const scale = Math.min(avail / cw, avail / ch);
+      const dwOut = Math.round(cw * scale);
+      const dhOut = Math.round(ch * scale);
+      octx.drawImage(
+        tmp,
+        0,
+        0,
+        cw,
+        ch,
+        Math.round((outSize - dwOut) / 2),
+        Math.round((outSize - dhOut) / 2),
+        dwOut,
+        dhOut,
+      );
+      return { subj, cutoutUrl: outCv.toDataURL('image/png') };
+    })
+    .filter((x): x is { subj: DetectedSceneSubject; cutoutUrl: string } => Boolean(x));
 }
 
 export function getBrowserHfToken(): string {
@@ -1653,6 +1884,7 @@ export async function runBrowserMvAdapterMultiView(
   recognition?: ImageRecognitionResult | null,
   userPrompt = '',
   seed = 42,
+  preIsolatedSubjects?: Array<{ subj: DetectedSceneSubject; cutoutUrl: string }>,
 ): Promise<{
   views: Partial<Record<'back' | 'left' | 'right', string>>;
   source: 'ai_synthesized';
@@ -1663,8 +1895,11 @@ export async function runBrowserMvAdapterMultiView(
 
   // Meshy-style multi-character flow: isolate each character first, generate 4 views per character independently,
   // and composite side-by-side cleanly so characters never collide in Back 180° or collapse in Right -90°.
-  if (subjects.length >= 2) {
-    const isolated = await isolateBrowserSubjects(cleanFront, subjects);
+  if (subjects.length >= 2 || (preIsolatedSubjects?.length ?? 0) >= 2) {
+    const isolated =
+      (preIsolatedSubjects?.length ?? 0) >= 2
+        ? preIsolatedSubjects!
+        : await isolateBrowserSubjects(cleanFront, subjects);
     if (isolated.length >= 2) {
       const perCharViews: Array<Partial<Record<'back' | 'left' | 'right', string>>> = [];
       for (const item of isolated) {

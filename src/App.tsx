@@ -68,6 +68,7 @@ import type { Viewport3DHandle } from './components/Viewport3D';
 import { RightInspector } from './components/RightInspector';
 import type { SessionAssetItem } from './components/RightInspector';
 import { SamplesDrawer } from './components/SamplesDrawer';
+import { CheckPeopleModal } from './components/CheckPeopleModal';
 import { PipelineModal } from './components/PipelineModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ExportModal } from './components/ExportModal';
@@ -75,6 +76,7 @@ import type {
   Blueprint3D,
   CropRect,
   DetailLevel,
+  DetectedSceneSubject,
   GenerationEngine,
   GenerationMode,
   ImagePreprocessSettings,
@@ -235,6 +237,11 @@ export default function App() {
 
   // Generation progress
   const [splitSubjectsWithAi, setSplitSubjectsWithAi] = useState(false);
+  const [checkPeopleOpen, setCheckPeopleOpen] = useState(false);
+  const [verifiedPersonCutouts, setVerifiedPersonCutouts] = useState<Array<{
+    subj: DetectedSceneSubject;
+    cutoutUrl: string;
+  }> | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [genProgress, setGenProgress] = useState(0);
   const [genStage, setGenStage] = useState('');
@@ -965,6 +972,7 @@ export default function App() {
               recognition,
               prompt,
               seed,
+              preIsolatedSubjects: verifiedPersonCutouts ?? undefined,
             });
             const resolved: Partial<Record<'back' | 'left' | 'right', string>> = {};
             setSynthNotice(
@@ -1031,6 +1039,7 @@ export default function App() {
               recognition,
               prompt,
               seed,
+              verifiedPersonCutouts ?? undefined,
             );
             setSynthNotice(
               'Synthesized 768px HD 360° AI turnaround views using VAST-AI MV-Adapter SDXL (Free GPU). Click Generate 3D Model to sculpt your full PBR .GLB!',
@@ -1516,18 +1525,25 @@ export default function App() {
           throw new Error('Cloud GPU generation timed out.');
         };
 
-        // 2. OPTIONAL MULTI-PERSON SEPARATION (ONLY when user explicitly enables Split Multi-Subject):
-        const detectedSubjects = splitSubjectsWithAi
-          ? (activeRec?.detectedSubjects ?? []).filter((s) => s && s.name).slice(0, 3)
-          : [];
+        // 2. OPTIONAL MULTI-PERSON SEPARATION (via Check People manual map or Split Multi-Subject AI):
+        const detectedSubjects =
+          verifiedPersonCutouts && verifiedPersonCutouts.length >= 2
+            ? verifiedPersonCutouts.map((v) => v.subj)
+            : splitSubjectsWithAi
+              ? (activeRec?.detectedSubjects ?? []).filter((s) => s && s.name).slice(0, 3)
+              : [];
         if (detectedSubjects.length >= 2) {
           setGenProgress(20);
           setGenStage(
             `Detected ${detectedSubjects.length} separate people — isolating each character cleanly...`,
           );
 
-          let validIsolated: Array<{ subj: (typeof detectedSubjects)[number]; cutoutUrl: string }> = [];
-          const isolatedList = await Promise.all(
+          let validIsolated: Array<{ subj: (typeof detectedSubjects)[number]; cutoutUrl: string }> =
+            verifiedPersonCutouts && verifiedPersonCutouts.length >= 2 ? verifiedPersonCutouts : [];
+          const isolatedList =
+            validIsolated.length >= 2
+              ? []
+              : await Promise.all(
             detectedSubjects.map(async (subj) => {
               try {
                 const isoRes = await fetch('/api/isolate-subject', {
@@ -2758,12 +2774,32 @@ export default function App() {
                       title="Off by default ($0 Gemini cost). Enable only if you want Gemini AI to split multi-person photos into separate 3D meshes."
                     >
                       <span className="text-slate-400">Split People (AI)</span>
-                      <input
-                        type="checkbox"
-                        checked={splitSubjectsWithAi}
-                        onChange={(e) => setSplitSubjectsWithAi(e.target.checked)}
-                        className="w-4 h-4 accent-teal-400 cursor-pointer"
-                      />
+                      <div className="flex items-center gap-2">
+                        {(editedFrontImage || frontImage) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSplitSubjectsWithAi(true);
+                              setCheckPeopleOpen(true);
+                            }}
+                            className={`px-2 py-0.5 rounded-md text-[11px] font-medium border transition ${
+                              verifiedPersonCutouts && verifiedPersonCutouts.length >= 2
+                                ? 'bg-teal-500/20 border-teal-400/50 text-teal-300'
+                                : 'bg-[#171c26] border-white/10 text-slate-300 hover:text-white hover:border-cyan-400/50'
+                            }`}
+                          >
+                            {verifiedPersonCutouts && verifiedPersonCutouts.length >= 2
+                              ? `Check people (${verifiedPersonCutouts.length} ✓)`
+                              : 'Check people'}
+                          </button>
+                        )}
+                        <input
+                          type="checkbox"
+                          checked={splitSubjectsWithAi}
+                          onChange={(e) => setSplitSubjectsWithAi(e.target.checked)}
+                          className="w-4 h-4 accent-teal-400 cursor-pointer"
+                        />
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between gap-2">
@@ -4205,6 +4241,17 @@ export default function App() {
         }}
         onLoadPreset={handleLoadPreset}
         onRunAiOnPreset={handleRunAiOnPreset}
+      />
+
+      <CheckPeopleModal
+        open={checkPeopleOpen}
+        cutoutDataUrl={imgSettings.neuralCutoutUrl || editedFrontImage || frontImage}
+        detectedSubjects={imgSettings.aiRecognition?.detectedSubjects ?? []}
+        onClose={() => setCheckPeopleOpen(false)}
+        onApply={(isolated) => {
+          setVerifiedPersonCutouts(isolated);
+          setSplitSubjectsWithAi(true);
+        }}
       />
 
       <PipelineModal
