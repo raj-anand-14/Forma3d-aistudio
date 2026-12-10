@@ -85,35 +85,66 @@ export async function shutdownBrowserWorker(overrideUrl?: string, overrideToken?
   }
 }
 
-export async function runBrowserWorkerSynthesizeViews(params: {
-  frontDataUrl: string;
-  angles: Array<'back' | 'left' | 'right'>;
-  recognition?: ImageRecognitionResult | null;
-  prompt?: string;
-  seed?: number;
-}): Promise<{
-  views: Partial<Record<'back' | 'left' | 'right', string>>;
-  source: 'ai_synthesized';
-  modelUsed: string;
-}> {
+export async function runBrowserWorkerIsolateCharacters(
+  imageDataUrl: string,
+  subjects: DetectedSceneSubject[],
+  seed = 42,
+): Promise<Array<{ subj: DetectedSceneSubject; cutoutUrl: string }>> {
   const base = getBrowserWorkerUrl();
-  if (!base) throw new Error('Colab/Kaggle GPU Worker URL not configured.');
+  if (!base || subjects.length < 2) return [];
   const tok = getBrowserWorkerToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
   };
 
+  const res = await fetch(`${base}/isolate-characters`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      imageDataUrl,
+      subjects: subjects.slice(0, 3).map((s) => `${s.name}${s.role ? ` (${s.role})` : ''}`),
+      seed: Number.isFinite(seed) ? seed : 42,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Worker isolate-characters (${res.status}): ${errText.slice(0, 160)}`);
+  }
+  const data = (await res.json()) as {
+    characters?: Array<{ index?: number; cutoutUrl?: string }>;
+  };
+  const chars = data?.characters ?? [];
+  const out: Array<{ subj: DetectedSceneSubject; cutoutUrl: string }> = [];
+  for (let i = 0; i < Math.min(subjects.length, chars.length); i++) {
+    const url = chars[i]?.cutoutUrl;
+    if (url) out.push({ subj: subjects[i], cutoutUrl: url });
+  }
+  return out;
+}
+
+async function runSingleWorkerSynthesizeCall(
+  base: string,
+  headers: Record<string, string>,
+  params: {
+    frontDataUrl: string;
+    angles: Array<'back' | 'left' | 'right'>;
+    prompt: string;
+    backDescription: string;
+    sideDescription: string;
+    seed: number;
+  },
+): Promise<{ views: Partial<Record<'back' | 'left' | 'right', string>>; modelUsed: string }> {
   const res = await fetch(`${base}/synthesize-views`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
       frontDataUrl: params.frontDataUrl,
       angles: params.angles,
-      prompt: params.recognition?.subjectName || params.prompt || '',
-      backDescription: params.recognition?.backViewDescription || '',
-      sideDescription: params.recognition?.sideProfileDescription || '',
-      seed: Number.isFinite(params.seed) ? params.seed : 42,
+      prompt: params.prompt,
+      backDescription: params.backDescription,
+      sideDescription: params.sideDescription,
+      seed: params.seed,
     }),
   });
   if (!res.ok) {
@@ -134,7 +165,75 @@ export async function runBrowserWorkerSynthesizeViews(params: {
     }
   }
   if (Object.keys(views).length === 0) throw new Error('Colab Qwen-Image-Edit returned no views.');
-  return { views, source: 'ai_synthesized', modelUsed };
+  return { views, modelUsed };
+}
+
+export async function runBrowserWorkerSynthesizeViews(params: {
+  frontDataUrl: string;
+  angles: Array<'back' | 'left' | 'right'>;
+  recognition?: ImageRecognitionResult | null;
+  prompt?: string;
+  seed?: number;
+}): Promise<{
+  views: Partial<Record<'back' | 'left' | 'right', string>>;
+  source: 'ai_synthesized';
+  modelUsed: string;
+}> {
+  const base = getBrowserWorkerUrl();
+  if (!base) throw new Error('Colab/Kaggle GPU Worker URL not configured.');
+  const tok = getBrowserWorkerToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+  };
+  const seed = Number.isFinite(params.seed) ? Number(params.seed) : 42;
+  const subjects = params.recognition?.detectedSubjects ?? [];
+
+  if (subjects.length >= 2) {
+    try {
+      const isolated = await runBrowserWorkerIsolateCharacters(params.frontDataUrl, subjects, seed);
+      if (isolated.length >= 2) {
+        const perChar: Array<Partial<Record<'back' | 'left' | 'right', string>>> = [];
+        let modelUsed = 'Qwen-Image-Edit (Colab Pro Isolated)';
+        for (const item of isolated) {
+          const single = await runSingleWorkerSynthesizeCall(base, headers, {
+            frontDataUrl: item.cutoutUrl,
+            angles: params.angles,
+            prompt: `${item.subj.name} (${item.subj.role})`,
+            backDescription: params.recognition?.backViewDescription || '',
+            sideDescription: params.recognition?.sideProfileDescription || '',
+            seed,
+          });
+          perChar.push(single.views);
+          modelUsed = `${single.modelUsed} · Isolated`;
+        }
+        const views: Partial<Record<'back' | 'left' | 'right', string>> = {};
+        for (const ang of params.angles) {
+          const imgs = perChar.map((c) => c[ang]).filter((u): u is string => Boolean(u));
+          if (imgs.length === isolated.length) {
+            views[ang] = await compositeSideBySideCutouts(imgs, 768);
+          } else if (imgs.length > 0) {
+            views[ang] = imgs[0];
+          }
+        }
+        if (Object.keys(views).length > 0) {
+          return { views, source: 'ai_synthesized', modelUsed };
+        }
+      }
+    } catch {
+      // Fall back to direct synthesize-views if /isolate-characters is unavailable
+    }
+  }
+
+  const single = await runSingleWorkerSynthesizeCall(base, headers, {
+    frontDataUrl: params.frontDataUrl,
+    angles: params.angles,
+    prompt: params.recognition?.subjectName || params.prompt || '',
+    backDescription: params.recognition?.backViewDescription || '',
+    sideDescription: params.recognition?.sideProfileDescription || '',
+    seed,
+  });
+  return { views: single.views, source: 'ai_synthesized', modelUsed: single.modelUsed };
 }
 
 export async function runBrowserWorker3D(params: {
@@ -196,6 +295,14 @@ export async function isolateBrowserSubjects(
   subjects: DetectedSceneSubject[],
 ): Promise<Array<{ subj: DetectedSceneSubject; cutoutUrl: string }>> {
   if (subjects.length < 2) return [];
+  if (getBrowserWorkerUrl()) {
+    try {
+      const workerChars = await runBrowserWorkerIsolateCharacters(cutoutDataUrl, subjects);
+      if (workerChars.length >= 2) return workerChars;
+    } catch {
+      // Fall back to local depth+texture isolation if worker is unavailable or on T4
+    }
+  }
   const img = await loadImageElement(cutoutDataUrl);
   const w = img.width;
   const h = img.height;
@@ -220,27 +327,65 @@ export async function isolateBrowserSubjects(
   }
   if (maxX <= minX || maxY <= minY) return [];
 
-  // Compute Depth-Anything-V2 depth map so overlapping foreground/background characters are separated by depth!
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+
+  // Compute luminance & local 7x7 texture energy on foreground pixels to detect high-contrast foreground sleeves/clothing
+  const lumArr = new Float32Array(w * h);
+  const texArr = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const p = i * 4;
+    lumArr[i] = (px[p] + px[p + 1] + px[p + 2]) / 3;
+  }
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const i = y * w + x;
+      if (px[i * 4 + 3] < 80) continue;
+      let minL = 255, maxL = 0;
+      for (let dy = -3; dy <= 3; dy++) {
+        const ny = y + dy;
+        if (ny < minY || ny > maxY) continue;
+        for (let dx = -3; dx <= 3; dx++) {
+          const nx = x + dx;
+          if (nx < minX || nx > maxX) continue;
+          const ni = ny * w + nx;
+          if (px[ni * 4 + 3] < 80) continue;
+          const l = lumArr[ni];
+          if (l < minL) minL = l;
+          if (l > maxL) maxL = l;
+        }
+      }
+      texArr[i] = maxL - minL;
+    }
+  }
+
+  // Compute Depth-Anything-V2 depth map + left/right mean depths for overlapping characters
   let depthGrid: Uint8Array | null = null;
   let dw = 0, dh = 0;
-  let medianDepth = 128;
+  let depthSplit = 128;
   try {
     const dOut = await runBrowserDepthMap(cutoutDataUrl);
     depthGrid = dOut.depthGrid;
     dw = dOut.width;
     dh = dOut.height;
+    let leftSum = 0, leftCnt = 0, rightSum = 0, rightCnt = 0;
     const fgDepths: number[] = [];
     for (let y = minY; y <= maxY; y += 2) {
       const dy = Math.min(dh - 1, Math.floor((y / h) * dh));
       for (let x = minX; x <= maxX; x += 2) {
         if (px[(y * w + x) * 4 + 3] < 120) continue;
         const dx = Math.min(dw - 1, Math.floor((x / w) * dw));
-        fgDepths.push(depthGrid[dy * dw + dx]);
+        const dVal = depthGrid[dy * dw + dx];
+        fgDepths.push(dVal);
+        if (x < minX + bw * 0.36) { leftSum += dVal; leftCnt++; }
+        if (x > minX + bw * 0.62) { rightSum += dVal; rightCnt++; }
       }
     }
-    if (fgDepths.length > 20) {
+    if (leftCnt > 20 && rightCnt > 20) {
+      depthSplit = (leftSum / leftCnt + rightSum / rightCnt) * 0.5;
+    } else if (fgDepths.length > 20) {
       fgDepths.sort((a, b) => a - b);
-      medianDepth = fgDepths[Math.floor(fgDepths.length * 0.52)];
+      depthSplit = fgDepths[Math.floor(fgDepths.length * 0.5)];
     }
   } catch {
     depthGrid = null;
@@ -249,15 +394,13 @@ export async function isolateBrowserSubjects(
   const sorted = [...subjects]
     .slice(0, 3)
     .sort((a, b) => (a.xOffset ?? 0) - (b.xOffset ?? 0));
-  const bw = maxX - minX + 1;
   const n = sorted.length;
 
   return sorted.map((subj, idx) => {
-    // Give each character a horizontal slice, and mask out pixels from the opposing depth layer in the overlap zone
-    const sliceStart = Math.max(0, Math.round(minX + (idx / n) * bw - (idx > 0 ? bw * 0.06 : bw * 0.03)));
-    const sliceEnd = Math.min(w, Math.round(minX + ((idx + 1) / n) * bw + (idx < n - 1 ? bw * 0.06 : bw * 0.03)));
+    const sliceStart = Math.max(0, Math.round(minX + (idx / n) * bw - (idx > 0 ? bw * 0.16 : bw * 0.02)));
+    const sliceEnd = Math.min(w, Math.round(minX + ((idx + 1) / n) * bw + (idx < n - 1 ? bw * 0.05 : bw * 0.02)));
     const sw = Math.max(32, sliceEnd - sliceStart);
-    const sh = Math.max(32, maxY - minY + 1);
+    const sh = Math.max(32, bh);
 
     const charCanvas = document.createElement('canvas');
     charCanvas.width = sw;
@@ -270,45 +413,136 @@ export async function isolateBrowserSubjects(
       const cd = cImg.data;
       const isFgSubject = subj.depthLayer === 'foreground';
       const isBgSubject = subj.depthLayer === 'midground' || subj.depthLayer === 'background';
-      // Only mask by depth in the central overlap zone (inner 35% facing the other character)
-      const overlapX0 = idx === 0 ? Math.round(sw * 0.62) : 0;
-      const overlapX1 = idx === 0 ? sw : Math.round(sw * 0.38);
+      const overlapX0 = minX + bw * 0.345;
+      const overlapX1 = minX + bw * 0.56;
 
       for (let yy = 0; yy < sh; yy++) {
         const sy = minY + yy;
         const dy = Math.min(dh - 1, Math.floor((sy / h) * dh));
-        for (let xx = overlapX0; xx < overlapX1; xx++) {
+        const ry = (sy - minY) / bh;
+        for (let xx = 0; xx < sw; xx++) {
           const p = (yy * sw + xx) * 4;
           if (cd[p + 3] < 40) continue;
           const sx = sliceStart + xx;
+          const rx = (sx - minX) / bw;
+          const si = sy * w + sx;
           const dx = Math.min(dw - 1, Math.floor((sx / w) * dw));
           const dVal = depthGrid[dy * dw + dx];
-          if (isBgSubject && dVal > medianDepth + 14) {
+          const inOverlap = sx >= overlapX0 && sx <= overlapX1;
+          const isHighTexFg = inOverlap && ry >= 0.24 && ry <= 0.62 && (texArr[si] > 36 || lumArr[si] > 92);
+          const isFgCollar = rx >= 0.44 && ry <= 0.35 && (dVal >= depthSplit - 16 || lumArr[si] > 70);
+          const belongsToFg = rx >= 0.55 || (inOverlap && (dVal >= depthSplit - 4 || isHighTexFg || isFgCollar));
+
+          if (isBgSubject && belongsToFg) {
             cd[p + 3] = 0;
-          } else if (isFgSubject && dVal < medianDepth - 18) {
+          } else if (isFgSubject && (!belongsToFg || (ry < 0.26 && rx < 0.375))) {
             cd[p + 3] = 0;
+          }
+        }
+      }
+
+      // Remove small disconnected islands (< 18% of largest component)
+      const visited = new Uint8Array(sw * sh);
+      let bestLen = 0;
+      const comps: number[][] = [];
+      for (let i = 0; i < sw * sh; i++) {
+        if (visited[i] || cd[i * 4 + 3] < 80) continue;
+        const comp: number[] = [];
+        const q: number[] = [i];
+        visited[i] = 1;
+        for (let qh = 0; qh < q.length; qh++) {
+          const cur = q[qh];
+          comp.push(cur);
+          const cx = cur % sw, cy = (cur - cx) / sw;
+          const nbs = [
+            cx > 0 ? cur - 1 : -1,
+            cx + 1 < sw ? cur + 1 : -1,
+            cy > 0 ? cur - sw : -1,
+            cy + 1 < sh ? cur + sw : -1,
+          ];
+          for (const nb of nbs) {
+            if (nb >= 0 && !visited[nb] && cd[nb * 4 + 3] >= 80) {
+              visited[nb] = 1;
+              q.push(nb);
+            }
+          }
+        }
+        comps.push(comp);
+        if (comp.length > bestLen) bestLen = comp.length;
+      }
+      const keep = new Uint8Array(sw * sh);
+      for (const c of comps) {
+        if (c.length >= bestLen * 0.18) {
+          for (const pixelIdx of c) keep[pixelIdx] = 1;
+        }
+      }
+      for (let i = 0; i < sw * sh; i++) {
+        if (!keep[i]) {
+          cd[i * 4] = 0; cd[i * 4 + 1] = 0; cd[i * 4 + 2] = 0; cd[i * 4 + 3] = 0;
+        }
+      }
+
+      // Smoothly fill horizontal interior gaps left by foreground occlusion on midground/background character
+      if (isBgSubject) {
+        for (let yy = Math.floor(sh * 0.22); yy <= Math.floor(sh * 0.62); yy++) {
+          let firstX = -1, lastX = -1;
+          for (let xx = Math.floor(sw * 0.28); xx < sw; xx++) {
+            if (cd[(yy * sw + xx) * 4 + 3] >= 120) {
+              if (firstX < 0) firstX = xx;
+              lastX = xx;
+            }
+          }
+          if (firstX >= 0 && lastX > firstX) {
+            for (let xx = firstX + 1; xx < lastX; xx++) {
+              const p = (yy * sw + xx) * 4;
+              if (cd[p + 3] < 120) {
+                const isHairBand = yy < sh * 0.29;
+                cd[p] = isHairBand ? 18 : 34;
+                cd[p + 1] = isHairBand ? 18 : 34;
+                cd[p + 2] = isHairBand ? 20 : 38;
+                cd[p + 3] = 255;
+              }
+            }
           }
         }
       }
       cctx.putImageData(cImg, 0, 0);
     }
 
+    // Tightly trim and center inside 768x768 output canvas
+    const cImg2 = cctx.getImageData(0, 0, sw, sh).data;
+    let tMinX = sw, tMinY = sh, tMaxX = -1, tMaxY = -1;
+    for (let yy = 0; yy < sh; yy++) {
+      for (let xx = 0; xx < sw; xx++) {
+        if (cImg2[(yy * sw + xx) * 4 + 3] >= 60) {
+          if (xx < tMinX) tMinX = xx;
+          if (xx > tMaxX) tMaxX = xx;
+          if (yy < tMinY) tMinY = yy;
+          if (yy > tMaxY) tMaxY = yy;
+        }
+      }
+    }
+    const cw = tMaxX >= tMinX ? tMaxX - tMinX + 1 : sw;
+    const ch = tMaxY >= tMinY ? tMaxY - tMinY + 1 : sh;
+    const sx0 = tMaxX >= tMinX ? tMinX : 0;
+    const sy0 = tMaxY >= tMinY ? tMinY : 0;
+
     const outSize = 768;
     const outCv = document.createElement('canvas');
     outCv.width = outSize;
     outCv.height = outSize;
     const octx = outCv.getContext('2d')!;
-    const pad = Math.round(outSize * 0.06);
+    const pad = Math.round(outSize * 0.08);
     const avail = outSize - pad * 2;
-    const scale = Math.min(avail / sw, avail / sh);
-    const dwOut = Math.round(sw * scale);
-    const dhOut = Math.round(sh * scale);
+    const scale = Math.min(avail / cw, avail / ch);
+    const dwOut = Math.round(cw * scale);
+    const dhOut = Math.round(ch * scale);
     octx.drawImage(
       charCanvas,
-      0,
-      0,
-      sw,
-      sh,
+      sx0,
+      sy0,
+      cw,
+      ch,
       Math.round((outSize - dwOut) / 2),
       Math.round((outSize - dhOut) / 2),
       dwOut,
@@ -1462,6 +1696,48 @@ export async function runBrowserMvAdapterMultiView(
   modelUsed: string;
 }> {
   const cleanFront = await desaturateRedEdgeSpill(cutoutDataUrl);
+  const subjects = recognition?.detectedSubjects ?? [];
+
+  // Meshy-style multi-character flow: isolate each character first, generate 4 views per character independently,
+  // and composite side-by-side cleanly so characters never collide in Back 180° or collapse in Right -90°.
+  if (subjects.length >= 2) {
+    const isolated = await isolateBrowserSubjects(cleanFront, subjects);
+    if (isolated.length >= 2) {
+      const perCharViews: Array<Partial<Record<'back' | 'left' | 'right', string>>> = [];
+      for (const item of isolated) {
+        const charPrompt = [
+          `single character ${item.subj.name}`,
+          item.subj.role,
+          (recognition?.materialPalette ?? []).slice(0, 4).join(', '),
+          userPrompt.trim(),
+          '3d character turnaround, clean white studio background, high quality',
+        ]
+          .filter((s) => typeof s === 'string' && s.trim().length > 0)
+          .join(', ')
+          .slice(0, 340);
+        const charRes = await runSingleMvAdapterCall(item.cutoutUrl, angles, charPrompt, seed);
+        perCharViews.push(charRes);
+      }
+
+      const views: Partial<Record<'back' | 'left' | 'right', string>> = {};
+      for (const ang of angles) {
+        const imgs = perCharViews.map((v) => v[ang]).filter((u): u is string => Boolean(u));
+        if (imgs.length === isolated.length) {
+          views[ang] = await compositeSideBySideCutouts(imgs, 768);
+        } else if (imgs.length > 0) {
+          views[ang] = imgs[0];
+        }
+      }
+      if (Object.keys(views).length > 0) {
+        return {
+          views,
+          source: 'ai_synthesized',
+          modelUsed: 'MV-Adapter SDXL (768px Per-Character Isolated)',
+        };
+      }
+    }
+  }
+
   const mvPrompt = [
     recognition?.subjectName,
     recognition?.subjectClass,
