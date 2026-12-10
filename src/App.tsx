@@ -663,8 +663,9 @@ export default function App() {
         const browserRec = await runBrowserClipRecognition(payloadUrl);
         setRecognition(browserRec);
         setSubjectType(browserRec.category);
-        if (browserRec.category === 'group') {
+        if (browserRec.category === 'group' || (browserRec.detectedSubjects?.length ?? 0) >= 2) {
           setGenMode('group');
+          setSplitSubjectsWithAi(true);
         } else {
           setGenMode((prev) => (prev === 'text' ? 'single' : prev));
         }
@@ -678,8 +679,9 @@ export default function App() {
       const rec = data.recognition as ImageRecognitionResult;
       setRecognition(rec);
       setSubjectType(rec.category);
-      if (rec.category === 'group') {
+      if (rec.category === 'group' || (rec.detectedSubjects?.length ?? 0) >= 2) {
         setGenMode('group');
+        setSplitSubjectsWithAi(true);
       } else {
         setGenMode((prev) => (prev === 'text' ? 'single' : prev));
       }

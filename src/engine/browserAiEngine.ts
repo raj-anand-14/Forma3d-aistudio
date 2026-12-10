@@ -168,6 +168,32 @@ export async function isolateBrowserSubjects(
   }
   if (maxX <= minX || maxY <= minY) return [];
 
+  // Compute Depth-Anything-V2 depth map so overlapping foreground/background characters are separated by depth!
+  let depthGrid: Uint8Array | null = null;
+  let dw = 0, dh = 0;
+  let medianDepth = 128;
+  try {
+    const dOut = await runBrowserDepthMap(cutoutDataUrl);
+    depthGrid = dOut.depthGrid;
+    dw = dOut.width;
+    dh = dOut.height;
+    const fgDepths: number[] = [];
+    for (let y = minY; y <= maxY; y += 2) {
+      const dy = Math.min(dh - 1, Math.floor((y / h) * dh));
+      for (let x = minX; x <= maxX; x += 2) {
+        if (px[(y * w + x) * 4 + 3] < 120) continue;
+        const dx = Math.min(dw - 1, Math.floor((x / w) * dw));
+        fgDepths.push(depthGrid[dy * dw + dx]);
+      }
+    }
+    if (fgDepths.length > 20) {
+      fgDepths.sort((a, b) => a - b);
+      medianDepth = fgDepths[Math.floor(fgDepths.length * 0.52)];
+    }
+  } catch {
+    depthGrid = null;
+  }
+
   const sorted = [...subjects]
     .slice(0, 3)
     .sort((a, b) => (a.xOffset ?? 0) - (b.xOffset ?? 0));
@@ -175,10 +201,46 @@ export async function isolateBrowserSubjects(
   const n = sorted.length;
 
   return sorted.map((subj, idx) => {
-    // Give each character a generous overlapping horizontal slice centered on their position
-    const sliceStart = Math.max(0, Math.round(minX + (idx / n) * bw - (idx > 0 ? bw * 0.08 : bw * 0.04)));
-    const sliceEnd = Math.min(w, Math.round(minX + ((idx + 1) / n) * bw + (idx < n - 1 ? bw * 0.08 : bw * 0.04)));
+    // Give each character a horizontal slice, and mask out pixels from the opposing depth layer in the overlap zone
+    const sliceStart = Math.max(0, Math.round(minX + (idx / n) * bw - (idx > 0 ? bw * 0.06 : bw * 0.03)));
+    const sliceEnd = Math.min(w, Math.round(minX + ((idx + 1) / n) * bw + (idx < n - 1 ? bw * 0.06 : bw * 0.03)));
     const sw = Math.max(32, sliceEnd - sliceStart);
+    const sh = Math.max(32, maxY - minY + 1);
+
+    const charCanvas = document.createElement('canvas');
+    charCanvas.width = sw;
+    charCanvas.height = sh;
+    const cctx = charCanvas.getContext('2d', { willReadFrequently: true })!;
+    cctx.drawImage(cv, sliceStart, minY, sw, sh, 0, 0, sw, sh);
+
+    if (depthGrid && dw > 0 && dh > 0 && n === 2) {
+      const cImg = cctx.getImageData(0, 0, sw, sh);
+      const cd = cImg.data;
+      const isFgSubject = subj.depthLayer === 'foreground';
+      const isBgSubject = subj.depthLayer === 'midground' || subj.depthLayer === 'background';
+      // Only mask by depth in the central overlap zone (inner 35% facing the other character)
+      const overlapX0 = idx === 0 ? Math.round(sw * 0.62) : 0;
+      const overlapX1 = idx === 0 ? sw : Math.round(sw * 0.38);
+
+      for (let yy = 0; yy < sh; yy++) {
+        const sy = minY + yy;
+        const dy = Math.min(dh - 1, Math.floor((sy / h) * dh));
+        for (let xx = overlapX0; xx < overlapX1; xx++) {
+          const p = (yy * sw + xx) * 4;
+          if (cd[p + 3] < 40) continue;
+          const sx = sliceStart + xx;
+          const dx = Math.min(dw - 1, Math.floor((sx / w) * dw));
+          const dVal = depthGrid[dy * dw + dx];
+          if (isBgSubject && dVal > medianDepth + 14) {
+            cd[p + 3] = 0;
+          } else if (isFgSubject && dVal < medianDepth - 18) {
+            cd[p + 3] = 0;
+          }
+        }
+      }
+      cctx.putImageData(cImg, 0, 0);
+    }
+
     const outSize = 768;
     const outCv = document.createElement('canvas');
     outCv.width = outSize;
@@ -186,19 +248,19 @@ export async function isolateBrowserSubjects(
     const octx = outCv.getContext('2d')!;
     const pad = Math.round(outSize * 0.06);
     const avail = outSize - pad * 2;
-    const scale = Math.min(avail / sw, avail / Math.max(1, maxY - minY + 1));
-    const dw = Math.round(sw * scale);
-    const dh = Math.round((maxY - minY + 1) * scale);
+    const scale = Math.min(avail / sw, avail / sh);
+    const dwOut = Math.round(sw * scale);
+    const dhOut = Math.round(sh * scale);
     octx.drawImage(
-      cv,
-      sliceStart,
-      minY,
+      charCanvas,
+      0,
+      0,
       sw,
-      maxY - minY + 1,
-      Math.round((outSize - dw) / 2),
-      Math.round((outSize - dh) / 2),
-      dw,
-      dh,
+      sh,
+      Math.round((outSize - dwOut) / 2),
+      Math.round((outSize - dhOut) / 2),
+      dwOut,
+      dhOut,
     );
     return { subj, cutoutUrl: outCv.toDataURL('image/png') };
   });
