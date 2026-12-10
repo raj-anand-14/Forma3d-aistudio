@@ -417,10 +417,14 @@ export async function isolateBrowserSubjects(
             subj.depthLayer === 'foreground' ||
             (sorted[otherIdx].depthLayer !== 'foreground' && myDepth > otherDepth);
 
-          if (iAmCloser && dVal < midDepth - 6) {
-            cd[p + 3] = 0;
-          } else if (!iAmCloser && dVal >= midDepth) {
-            cd[p + 3] = 0;
+          if (iAmCloser) {
+            // Protect foreground limbs/elbows: only drop pixels clearly at the background subject's depth
+            if (dVal < otherDepth + 8) cd[p + 3] = 0;
+          } else {
+            // Protect background subject's head/face (top 28%) and lower legs (bottom 25%) inside their own bbox
+            const relY = yy / Math.max(1, sh);
+            const inTorsoOverlap = relY >= 0.25 && relY <= 0.72;
+            if (inTorsoOverlap && dVal >= midDepth + 4) cd[p + 3] = 0;
           }
         }
       }
