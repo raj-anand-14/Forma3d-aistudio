@@ -330,63 +330,14 @@ export async function isolateBrowserSubjects(
   const bw = maxX - minX + 1;
   const bh = maxY - minY + 1;
 
-  // Compute luminance & local 7x7 texture energy on foreground pixels to detect high-contrast foreground sleeves/clothing
-  const lumArr = new Float32Array(w * h);
-  const texArr = new Float32Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    const p = i * 4;
-    lumArr[i] = (px[p] + px[p + 1] + px[p + 2]) / 3;
-  }
-  for (let y = minY; y <= maxY; y++) {
-    for (let x = minX; x <= maxX; x++) {
-      const i = y * w + x;
-      if (px[i * 4 + 3] < 80) continue;
-      let minL = 255, maxL = 0;
-      for (let dy = -3; dy <= 3; dy++) {
-        const ny = y + dy;
-        if (ny < minY || ny > maxY) continue;
-        for (let dx = -3; dx <= 3; dx++) {
-          const nx = x + dx;
-          if (nx < minX || nx > maxX) continue;
-          const ni = ny * w + nx;
-          if (px[ni * 4 + 3] < 80) continue;
-          const l = lumArr[ni];
-          if (l < minL) minL = l;
-          if (l > maxL) maxL = l;
-        }
-      }
-      texArr[i] = maxL - minL;
-    }
-  }
-
-  // Compute Depth-Anything-V2 depth map + left/right mean depths for overlapping characters
+  // Compute Depth-Anything-V2 depth map for resolving overlapping bounding boxes
   let depthGrid: Uint8Array | null = null;
   let dw = 0, dh = 0;
-  let depthSplit = 128;
   try {
     const dOut = await runBrowserDepthMap(cutoutDataUrl);
     depthGrid = dOut.depthGrid;
     dw = dOut.width;
     dh = dOut.height;
-    let leftSum = 0, leftCnt = 0, rightSum = 0, rightCnt = 0;
-    const fgDepths: number[] = [];
-    for (let y = minY; y <= maxY; y += 2) {
-      const dy = Math.min(dh - 1, Math.floor((y / h) * dh));
-      for (let x = minX; x <= maxX; x += 2) {
-        if (px[(y * w + x) * 4 + 3] < 120) continue;
-        const dx = Math.min(dw - 1, Math.floor((x / w) * dw));
-        const dVal = depthGrid[dy * dw + dx];
-        fgDepths.push(dVal);
-        if (x < minX + bw * 0.36) { leftSum += dVal; leftCnt++; }
-        if (x > minX + bw * 0.62) { rightSum += dVal; rightCnt++; }
-      }
-    }
-    if (leftCnt > 20 && rightCnt > 20) {
-      depthSplit = (leftSum / leftCnt + rightSum / rightCnt) * 0.5;
-    } else if (fgDepths.length > 20) {
-      fgDepths.sort((a, b) => a - b);
-      depthSplit = fgDepths[Math.floor(fgDepths.length * 0.5)];
-    }
   } catch {
     depthGrid = null;
   }
@@ -396,52 +347,85 @@ export async function isolateBrowserSubjects(
     .sort((a, b) => (a.xOffset ?? 0) - (b.xOffset ?? 0));
   const n = sorted.length;
 
+  // Convert each detected subject's [ymin, xmin, ymax, xmax] bbox (0..1000 or 0..1) into pixel rects
+  const rects = sorted.map((subj, idx) => {
+    const b = subj.bbox;
+    if (Array.isArray(b) && b.length === 4 && b[2] > b[0] && b[3] > b[1]) {
+      const scale = Math.max(b[0], b[1], b[2], b[3]) > 1.5 ? 1000 : 1;
+      const y0 = Math.max(0, Math.floor((b[0] / scale) * h));
+      const x0 = Math.max(0, Math.floor((b[1] / scale) * w));
+      const y1 = Math.min(h - 1, Math.ceil((b[2] / scale) * h));
+      const x1 = Math.min(w - 1, Math.ceil((b[3] / scale) * w));
+      if (x1 - x0 >= 24 && y1 - y0 >= 24) {
+        return { x0, y0, x1, y1 };
+      }
+    }
+    const x0 = Math.max(0, Math.round(minX + (idx / n) * bw - (idx > 0 ? bw * 0.06 : bw * 0.02)));
+    const x1 = Math.min(w - 1, Math.round(minX + ((idx + 1) / n) * bw + (idx < n - 1 ? bw * 0.06 : bw * 0.02)));
+    return { x0, y0: minY, x1, y1: maxY };
+  });
+
+  // Estimate each subject's mean depth from its non-overlapping core pixels
+  const meanDepths = rects.map((r, idx) => {
+    if (!depthGrid || dw <= 0 || dh <= 0) return 128;
+    let sum = 0, cnt = 0;
+    for (let y = r.y0; y <= r.y1; y += 2) {
+      const dy = Math.min(dh - 1, Math.floor((y / h) * dh));
+      for (let x = r.x0; x <= r.x1; x += 2) {
+        if (px[(y * w + x) * 4 + 3] < 120) continue;
+        const inOther = rects.some((o, oi) => oi !== idx && x >= o.x0 && x <= o.x1 && y >= o.y0 && y <= o.y1);
+        if (inOther) continue;
+        const dx = Math.min(dw - 1, Math.floor((x / w) * dw));
+        sum += depthGrid[dy * dw + dx];
+        cnt++;
+      }
+    }
+    return cnt > 20 ? sum / cnt : 128;
+  });
+
   return sorted.map((subj, idx) => {
-    const sliceStart = Math.max(0, Math.round(minX + (idx / n) * bw - (idx > 0 ? bw * 0.16 : bw * 0.02)));
-    const sliceEnd = Math.min(w, Math.round(minX + ((idx + 1) / n) * bw + (idx < n - 1 ? bw * 0.05 : bw * 0.02)));
-    const sw = Math.max(32, sliceEnd - sliceStart);
-    const sh = Math.max(32, bh);
+    const r = rects[idx];
+    const sw = Math.max(32, r.x1 - r.x0 + 1);
+    const sh = Math.max(32, r.y1 - r.y0 + 1);
 
     const charCanvas = document.createElement('canvas');
     charCanvas.width = sw;
     charCanvas.height = sh;
     const cctx = charCanvas.getContext('2d', { willReadFrequently: true })!;
-    cctx.drawImage(cv, sliceStart, minY, sw, sh, 0, 0, sw, sh);
+    cctx.drawImage(cv, r.x0, r.y0, sw, sh, 0, 0, sw, sh);
 
-    if (depthGrid && dw > 0 && dh > 0 && n === 2) {
+    if (depthGrid && dw > 0 && dh > 0 && n >= 2) {
       const cImg = cctx.getImageData(0, 0, sw, sh);
       const cd = cImg.data;
-      const isFgSubject = subj.depthLayer === 'foreground';
-      const isBgSubject = subj.depthLayer === 'midground' || subj.depthLayer === 'background';
-      const overlapX0 = minX + bw * 0.345;
-      const overlapX1 = minX + bw * 0.56;
+      const myDepth = meanDepths[idx];
 
       for (let yy = 0; yy < sh; yy++) {
-        const sy = minY + yy;
+        const sy = r.y0 + yy;
         const dy = Math.min(dh - 1, Math.floor((sy / h) * dh));
-        const ry = (sy - minY) / bh;
         for (let xx = 0; xx < sw; xx++) {
           const p = (yy * sw + xx) * 4;
           if (cd[p + 3] < 40) continue;
-          const sx = sliceStart + xx;
-          const rx = (sx - minX) / bw;
-          const si = sy * w + sx;
+          const sx = r.x0 + xx;
+          const otherIdx = rects.findIndex((o, oi) => oi !== idx && sx >= o.x0 && sx <= o.x1 && sy >= o.y0 && sy <= o.y1);
+          if (otherIdx < 0) continue;
+
           const dx = Math.min(dw - 1, Math.floor((sx / w) * dw));
           const dVal = depthGrid[dy * dw + dx];
-          const inOverlap = sx >= overlapX0 && sx <= overlapX1;
-          const isHighTexFg = inOverlap && ry >= 0.24 && ry <= 0.62 && (texArr[si] > 36 || lumArr[si] > 92);
-          const isFgCollar = rx >= 0.44 && ry <= 0.35 && (dVal >= depthSplit - 16 || lumArr[si] > 70);
-          const belongsToFg = rx >= 0.55 || (inOverlap && (dVal >= depthSplit - 4 || isHighTexFg || isFgCollar));
+          const otherDepth = meanDepths[otherIdx];
+          const midDepth = (myDepth + otherDepth) * 0.5;
+          const iAmCloser =
+            subj.depthLayer === 'foreground' ||
+            (sorted[otherIdx].depthLayer !== 'foreground' && myDepth > otherDepth);
 
-          if (isBgSubject && belongsToFg) {
+          if (iAmCloser && dVal < midDepth - 6) {
             cd[p + 3] = 0;
-          } else if (isFgSubject && (!belongsToFg || (ry < 0.26 && rx < 0.375))) {
+          } else if (!iAmCloser && dVal >= midDepth) {
             cd[p + 3] = 0;
           }
         }
       }
 
-      // Remove small disconnected islands (< 18% of largest component)
+      // Remove small disconnected islands (< 15% of largest component)
       const visited = new Uint8Array(sw * sh);
       let bestLen = 0;
       const comps: number[][] = [];
@@ -472,38 +456,13 @@ export async function isolateBrowserSubjects(
       }
       const keep = new Uint8Array(sw * sh);
       for (const c of comps) {
-        if (c.length >= bestLen * 0.18) {
+        if (c.length >= bestLen * 0.15) {
           for (const pixelIdx of c) keep[pixelIdx] = 1;
         }
       }
       for (let i = 0; i < sw * sh; i++) {
         if (!keep[i]) {
           cd[i * 4] = 0; cd[i * 4 + 1] = 0; cd[i * 4 + 2] = 0; cd[i * 4 + 3] = 0;
-        }
-      }
-
-      // Smoothly fill horizontal interior gaps left by foreground occlusion on midground/background character
-      if (isBgSubject) {
-        for (let yy = Math.floor(sh * 0.22); yy <= Math.floor(sh * 0.62); yy++) {
-          let firstX = -1, lastX = -1;
-          for (let xx = Math.floor(sw * 0.28); xx < sw; xx++) {
-            if (cd[(yy * sw + xx) * 4 + 3] >= 120) {
-              if (firstX < 0) firstX = xx;
-              lastX = xx;
-            }
-          }
-          if (firstX >= 0 && lastX > firstX) {
-            for (let xx = firstX + 1; xx < lastX; xx++) {
-              const p = (yy * sw + xx) * 4;
-              if (cd[p + 3] < 120) {
-                const isHairBand = yy < sh * 0.29;
-                cd[p] = isHairBand ? 18 : 34;
-                cd[p + 1] = isHairBand ? 18 : 34;
-                cd[p + 2] = isHairBand ? 20 : 38;
-                cd[p + 3] = 255;
-              }
-            }
-          }
         }
       }
       cctx.putImageData(cImg, 0, 0);
