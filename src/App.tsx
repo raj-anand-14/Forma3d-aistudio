@@ -57,6 +57,7 @@ import {
   runBrowserMvAdapterMultiView,
   runBrowserRmbg,
   runBrowserWorker3D,
+  runBrowserWorkerSynthesizeViews,
   runBrowserZero123MultiView,
   synthesizeBrowserTurnaroundCutouts,
 } from './engine/browserAiEngine';
@@ -953,6 +954,43 @@ export default function App() {
           const prep = await generatePreparedImageSet(sourceRaw, activeSet, 1024);
           // ALWAYS pass the transparent RGBA cutout (never solid white preparedFor3DUrl) so silhouettes stay spotless!
           frontForSynth = prep.cutoutUrl || prep.preparedFor3DUrl;
+        }
+
+        // Priority #0: Connected Colab Pro GPU Worker (Qwen-Image-Edit on L4/A100, $0 API cost!)
+        if (getBrowserWorkerUrl() && frontForSynth) {
+          try {
+            const qw = await runBrowserWorkerSynthesizeViews({
+              frontDataUrl: frontForSynth,
+              angles,
+              recognition,
+              prompt,
+              seed,
+            });
+            const resolved: Partial<Record<'back' | 'left' | 'right', string>> = {};
+            setSynthNotice(
+              `Synthesized 360° turnaround views using ${qw.modelUsed}! Click Generate 3D Model to sculpt your full PBR .GLB.`,
+            );
+            setTurnaround((prev) => {
+              const next = { ...prev };
+              for (const a of angles) {
+                const imgUrl = qw.views[a] || frontForSynth;
+                resolved[a] = imgUrl;
+                next[a] = {
+                  rawUrl: imgUrl,
+                  cutoutUrl: imgUrl,
+                  depthUrl: null,
+                  status: 'ready',
+                  source: 'ai_synthesized',
+                  modelUsed: qw.modelUsed,
+                  error: null,
+                };
+              }
+              return next;
+            });
+            return resolved;
+          } catch {
+            // Fall through to /api/synthesize-views or MV-Adapter SDXL if worker is on 15GB T4 or offline
+          }
         }
 
         const res = await fetch('/api/synthesize-views', {

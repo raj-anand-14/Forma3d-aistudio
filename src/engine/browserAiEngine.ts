@@ -85,6 +85,58 @@ export async function shutdownBrowserWorker(overrideUrl?: string, overrideToken?
   }
 }
 
+export async function runBrowserWorkerSynthesizeViews(params: {
+  frontDataUrl: string;
+  angles: Array<'back' | 'left' | 'right'>;
+  recognition?: ImageRecognitionResult | null;
+  prompt?: string;
+  seed?: number;
+}): Promise<{
+  views: Partial<Record<'back' | 'left' | 'right', string>>;
+  source: 'ai_synthesized';
+  modelUsed: string;
+}> {
+  const base = getBrowserWorkerUrl();
+  if (!base) throw new Error('Colab/Kaggle GPU Worker URL not configured.');
+  const tok = getBrowserWorkerToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+  };
+
+  const res = await fetch(`${base}/synthesize-views`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      frontDataUrl: params.frontDataUrl,
+      angles: params.angles,
+      prompt: params.recognition?.subjectName || params.prompt || '',
+      backDescription: params.recognition?.backViewDescription || '',
+      sideDescription: params.recognition?.sideProfileDescription || '',
+      seed: Number.isFinite(params.seed) ? params.seed : 42,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Worker synthesize-views (${res.status}): ${errText.slice(0, 160)}`);
+  }
+  const data = (await res.json()) as {
+    views?: Record<string, { cutoutDataUrl?: string; rawDataUrl?: string; modelUsed?: string }>;
+  };
+  const views: Partial<Record<'back' | 'left' | 'right', string>> = {};
+  let modelUsed = 'Qwen-Image-Edit (Colab Pro GPU)';
+  for (const ang of params.angles) {
+    const item = data?.views?.[ang];
+    const url = item?.cutoutDataUrl || item?.rawDataUrl;
+    if (url) {
+      views[ang] = url;
+      if (item?.modelUsed) modelUsed = item.modelUsed;
+    }
+  }
+  if (Object.keys(views).length === 0) throw new Error('Colab Qwen-Image-Edit returned no views.');
+  return { views, source: 'ai_synthesized', modelUsed };
+}
+
 export async function runBrowserWorker3D(params: {
   frontDataUrl: string;
   backDataUrl?: string;
