@@ -1232,13 +1232,13 @@ export async function runBrowserMvAdapterMultiView(
           data: [
             mvPrompt || 'high quality 3D turnaround studio render',
             fileRef,
-            true,
+            false,
             Number.isFinite(seed) ? seed : 42,
             false,
-            3.0,
-            24,
+            3.5,
+            28,
             1.0,
-            'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face',
+            'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face, cropped head',
           ],
         }),
       });
@@ -1292,11 +1292,17 @@ export async function runBrowserMvAdapterMultiView(
           tc.height = vImg.height;
           const tctx = tc.getContext('2d', { willReadFrequently: true })!;
           tctx.drawImage(vImg, 0, 0);
-          const idata = tctx.getImageData(0, 0, vImg.width, vImg.height);
-          // MV-Adapter renders on flat neutral gray (#7F7F7F) — tight 26 tolerance keeps silver/dark clothes 100% solid
-          stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 26);
-          tctx.putImageData(idata, 0, 0);
-          views[angle] = tc.toDataURL('image/png');
+          // Use neural RMBG-1.4 when available for razor-sharp edges & zero gray halo, fallback to studio bg strip
+          const rawViewDataUrl = tc.toDataURL('image/png');
+          try {
+            const rm = await runBrowserRmbg(rawViewDataUrl);
+            views[angle] = rm.cutoutDataUrl;
+          } catch {
+            const idata = tctx.getImageData(0, 0, vImg.width, vImg.height);
+            stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 26);
+            tctx.putImageData(idata, 0, 0);
+            views[angle] = tc.toDataURL('image/png');
+          }
         } finally {
           URL.revokeObjectURL(objUrl);
         }
@@ -1711,7 +1717,7 @@ export async function synthesizeBrowserTurnaroundCutouts(
         const fr = src[idx * 4], fg = src[idx * 4 + 1], fb = src[idx * 4 + 2];
         const [br, bg, bb] = getRearColor(x, y);
 
-        const slices = 5;
+        const slices = 16;
         for (let s = 0; s < slices; s++) {
           const frac = s / (slices - 1); // 0 = front, 1 = back
           const z = zCenter + (0.5 - frac) * thick;
