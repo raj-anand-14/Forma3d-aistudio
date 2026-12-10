@@ -1232,13 +1232,13 @@ export async function runBrowserMvAdapterMultiView(
           data: [
             mvPrompt || 'high quality 3D turnaround studio render',
             fileRef,
-            false,
+            true,
             Number.isFinite(seed) ? seed : 42,
             false,
-            3.5,
+            3.0,
             28,
             1.0,
-            'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face, cropped head',
+            'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face, smoke, fog, mist',
           ],
         }),
       });
@@ -1292,17 +1292,11 @@ export async function runBrowserMvAdapterMultiView(
           tc.height = vImg.height;
           const tctx = tc.getContext('2d', { willReadFrequently: true })!;
           tctx.drawImage(vImg, 0, 0);
-          // Use neural RMBG-1.4 when available for razor-sharp edges & zero gray halo, fallback to studio bg strip
-          const rawViewDataUrl = tc.toDataURL('image/png');
-          try {
-            const rm = await runBrowserRmbg(rawViewDataUrl);
-            views[angle] = rm.cutoutDataUrl;
-          } catch {
-            const idata = tctx.getImageData(0, 0, vImg.width, vImg.height);
-            stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 26);
-            tctx.putImageData(idata, 0, 0);
-            views[angle] = tc.toDataURL('image/png');
-          }
+          const idata = tctx.getImageData(0, 0, vImg.width, vImg.height);
+          // MV-Adapter renders on flat neutral gray (#7F7F7F) — border flood-fill keeps dark/silver outfits 100% solid
+          stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 26);
+          tctx.putImageData(idata, 0, 0);
+          views[angle] = tc.toDataURL('image/png');
         } finally {
           URL.revokeObjectURL(objUrl);
         }
