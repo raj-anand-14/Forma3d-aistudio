@@ -34,8 +34,6 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   const [undoStack, setUndoStack] = useState<Uint8Array[]>([]);
   const [initialLabels, setInitialLabels] = useState<Uint8Array | null>(null);
   const [loading, setLoading] = useState(false);
-  const [brushRadius, setBrushRadius] = useState<number>(24);
-  const isPaintingRef = useRef(false);
 
   useEffect(() => {
     if (!open || !cutoutDataUrl) return;
@@ -95,41 +93,70 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
     if (mapState) drawOverlay(mapState);
   }, [mapState, drawOverlay]);
 
-  const paintAt = useCallback(
-    (clientX: number, clientY: number, pushUndo: boolean) => {
+  // Point-click edge-aware region fill: clicking any part reassigns that connected region to activePerson
+  const handlePointClick = useCallback(
+    (clientX: number, clientY: number) => {
       if (!mapState || !canvasRef.current) return;
       const rect = canvasRef.current.getBoundingClientRect();
       const cx = Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * mapState.width);
       const cy = Math.round(((clientY - rect.top) / Math.max(1, rect.height)) * mapState.height);
       if (cx < 0 || cx >= mapState.width || cy < 0 || cy >= mapState.height) return;
 
-      if (pushUndo) {
-        setUndoStack((prev) => [...prev.slice(-24), new Uint8Array(mapState.labels)]);
-      }
-
-      const r = Math.max(8, Math.round((brushRadius / 500) * Math.max(mapState.width, mapState.height)));
-      const r2 = r * r;
       const { width: w, height: h, rgba, labels } = mapState;
-      const nextLabels = new Uint8Array(labels);
+      const seedIdx = cy * w + cx;
+      if (rgba[seedIdx * 4 + 3] < 30) return;
 
-      for (let dy = -r; dy <= r; dy++) {
-        const y = cy + dy;
-        if (y < 0 || y >= h) continue;
-        for (let dx = -r; dx <= r; dx++) {
-          if (dx * dx + dy * dy > r2) continue;
-          const x = cx + dx;
-          if (x < 0 || x >= w) continue;
-          const i = y * w + x;
-          if (rgba[i * 4 + 3] >= 30) {
-            nextLabels[i] = activePerson;
+      setUndoStack((prev) => [...prev.slice(-24), new Uint8Array(labels)]);
+      const nextLabels = new Uint8Array(labels);
+      const seedLabel = labels[seedIdx];
+      const sr = rgba[seedIdx * 4];
+      const sg = rgba[seedIdx * 4 + 1];
+      const sb = rgba[seedIdx * 4 + 2];
+      const maxR = Math.max(36, Math.round(Math.max(w, h) * 0.16));
+      const maxR2 = maxR * maxR;
+
+      const visited = new Uint8Array(w * h);
+      const q: number[] = [seedIdx];
+      visited[seedIdx] = 1;
+      nextLabels[seedIdx] = activePerson;
+
+      for (let qh = 0; qh < q.length; qh++) {
+        const cur = q[qh];
+        const x = cur % w;
+        const y = (cur - x) / w;
+        const cp = cur * 4;
+        const cr = rgba[cp], cg = rgba[cp + 1], cb = rgba[cp + 2];
+
+        const nbs = [
+          x > 0 ? cur - 1 : -1,
+          x + 1 < w ? cur + 1 : -1,
+          y > 0 ? cur - w : -1,
+          y + 1 < h ? cur + w : -1,
+        ];
+        for (const nb of nbs) {
+          if (nb < 0 || visited[nb]) continue;
+          const np = nb * 4;
+          if (rgba[np + 3] < 30) continue;
+          const nx = nb % w;
+          const ny = (nb - nx) / w;
+          if ((nx - cx) ** 2 + (ny - cy) ** 2 > maxR2) continue;
+
+          // Stay within the clicked person's existing region & stop at strong color/luminance boundaries
+          const sameOldLabel = labels[nb] === seedLabel;
+          const stepDiff = Math.hypot(rgba[np] - cr, rgba[np + 1] - cg, rgba[np + 2] - cb);
+          const seedDiff = Math.hypot(rgba[np] - sr, rgba[np + 1] - sg, rgba[np + 2] - sb);
+          const d2 = (nx - cx) ** 2 + (ny - cy) ** 2;
+          if ((sameOldLabel && (stepDiff < 42 || d2 < 256)) || seedDiff < 38) {
+            visited[nb] = 1;
+            nextLabels[nb] = activePerson;
+            q.push(nb);
           }
         }
       }
 
-      const updated: PersonAssignmentMap = { ...mapState, labels: nextLabels };
-      setMapState(updated);
+      setMapState({ ...mapState, labels: nextLabels });
     },
-    [mapState, activePerson, brushRadius],
+    [mapState, activePerson],
   );
 
   if (!open) return null;
@@ -143,7 +170,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
           <div>
             <h2 className="text-lg font-semibold text-white">People in this photo</h2>
             <p className="text-xs text-slate-400 mt-1">
-              Each colour is one person. Each person is built as their own 3D model and placed as in the photo. If part of someone has the wrong colour, pick that person below and click or drag over the part.
+              Each colour is one person. Each person is built as their own 3D model and placed as in the photo. If part of someone has the wrong colour, pick that person below and click the part.
             </p>
           </div>
           <button
@@ -156,43 +183,30 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
           </button>
         </div>
 
-        <div className="px-5 py-2 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            {Array.from({ length: Math.min(3, subjectCount) }).map((_, idx) => {
-              const pNum = idx + 1;
-              const style = PERSON_COLORS[idx];
-              const isSelected = activePerson === pNum;
-              const title = mapState?.subjects[idx]?.name && mapState.subjects[idx].name !== 'Unknown'
-                ? `${style.label} · ${mapState.subjects[idx].name}`
-                : style.label;
-              return (
-                <button
-                  key={pNum}
-                  type="button"
-                  onClick={() => setActivePerson(pNum)}
-                  className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border transition ${
-                    isSelected
-                      ? 'bg-[#1e2638] border-cyan-400/70 text-white shadow-sm'
-                      : 'bg-[#161b26] border-white/10 text-slate-300 hover:border-white/25'
-                  }`}
-                >
-                  <span className={`w-2.5 h-2.5 rounded-full ${style.dot}`} />
-                  <span>{title}</span>
-                </button>
-              );
-            })}
-          </div>
-          <label className="flex items-center gap-2 text-[11px] text-slate-400">
-            <span>Brush</span>
-            <input
-              type="range"
-              min={8}
-              max={48}
-              value={brushRadius}
-              onChange={(e) => setBrushRadius(Number(e.target.value))}
-              className="w-20 accent-cyan-400"
-            />
-          </label>
+        <div className="px-5 py-2 flex flex-wrap items-center gap-2">
+          {Array.from({ length: Math.min(3, subjectCount) }).map((_, idx) => {
+            const pNum = idx + 1;
+            const style = PERSON_COLORS[idx];
+            const isSelected = activePerson === pNum;
+            const title = mapState?.subjects[idx]?.name && mapState.subjects[idx].name !== 'Unknown'
+              ? `${style.label} · ${mapState.subjects[idx].name}`
+              : style.label;
+            return (
+              <button
+                key={pNum}
+                type="button"
+                onClick={() => setActivePerson(pNum)}
+                className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border transition ${
+                  isSelected
+                    ? 'bg-[#1e2638] border-cyan-400/70 text-white shadow-sm'
+                    : 'bg-[#161b26] border-white/10 text-slate-300 hover:border-white/25'
+                }`}
+              >
+                <span className={`w-2.5 h-2.5 rounded-full ${style.dot}`} />
+                <span>{title}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div className="px-5 py-2">
@@ -202,24 +216,8 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
             ) : (
               <canvas
                 ref={canvasRef}
-                onPointerDown={(e) => {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  isPaintingRef.current = true;
-                  paintAt(e.clientX, e.clientY, true);
-                }}
-                onPointerMove={(e) => {
-                  if (!isPaintingRef.current) return;
-                  paintAt(e.clientX, e.clientY, false);
-                }}
-                onPointerUp={(e) => {
-                  isPaintingRef.current = false;
-                  try {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                  } catch {
-                    // ignore
-                  }
-                }}
-                className="max-w-full max-h-[400px] w-auto h-auto cursor-crosshair touch-none"
+                onClick={(e) => handlePointClick(e.clientX, e.clientY)}
+                className="max-w-full max-h-[400px] w-auto h-auto cursor-crosshair"
               />
             )}
           </div>

@@ -642,17 +642,36 @@ export async function computePersonAssignmentMap(
         labels[idx] = candidates[0] + 1;
       } else if (candidates.length > 1) {
         const dVal = depthGrid && dw > 0 ? depthGrid[dy * dw + Math.min(dw - 1, Math.floor((x / w) * dw))] : 128;
-        let bestS = candidates[0];
-        let bestDist = Math.abs(dVal - meanDepths[bestS]);
-        for (let k = 1; k < candidates.length; k++) {
-          const s = candidates[k];
-          const dist = Math.abs(dVal - meanDepths[s]);
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestS = s;
+        // Identify foreground vs background candidate in this overlap
+        let fgS = candidates[0];
+        let bgS = candidates[1];
+        if (subjects[bgS].depthLayer === 'foreground' || (subjects[fgS].depthLayer !== 'foreground' && meanDepths[bgS] > meanDepths[fgS])) {
+          fgS = candidates[1];
+          bgS = candidates[0];
+        }
+        // Compute local 5x5 texture range to keep high-contrast foreground sleeves (e.g. snakeskin) with foreground
+        let minL = 255, maxL = 0;
+        for (let oy = -2; oy <= 2; oy++) {
+          const ny = y + oy;
+          if (ny < 0 || ny >= h) continue;
+          for (let ox = -2; ox <= 2; ox++) {
+            const nx = x + ox;
+            if (nx < 0 || nx >= w) continue;
+            const np = (ny * w + nx) * 4;
+            if (rgba[np + 3] < 40) continue;
+            const l = (rgba[np] + rgba[np + 1] + rgba[np + 2]) / 3;
+            if (l < minL) minL = l;
+            if (l > maxL) maxL = l;
           }
         }
-        labels[idx] = bestS + 1;
+        const tex = maxL - minL;
+        const p4 = idx * 4;
+        const lum = (rgba[p4] + rgba[p4 + 1] + rgba[p4 + 2]) / 3;
+        const bgDepth = meanDepths[bgS];
+        const belongsToFg =
+          dVal >= bgDepth + 14 ||
+          (y < h * 0.65 && tex > 34 && lum > 76 && dVal >= bgDepth - 4);
+        labels[idx] = (belongsToFg ? fgS : bgS) + 1;
       } else {
         // Nearest subject center fallback for stray edge pixels
         let bestS = 0;
@@ -668,6 +687,44 @@ export async function computePersonAssignmentMap(
           }
         }
         labels[idx] = bestS + 1;
+      }
+    }
+  }
+
+  // Smooth out disconnected label islands (< 12% of that person's main component) so e.g. bright leg prints don't flip person
+  for (let lbl = 1; lbl <= subjects.length; lbl++) {
+    const visited = new Uint8Array(w * h);
+    const comps: number[][] = [];
+    let maxLen = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (visited[i] || labels[i] !== lbl) continue;
+      const comp: number[] = [];
+      const q: number[] = [i];
+      visited[i] = 1;
+      for (let qh = 0; qh < q.length; qh++) {
+        const cur = q[qh];
+        comp.push(cur);
+        const cx = cur % w, cy = (cur - cx) / w;
+        const nbs = [
+          cx > 0 ? cur - 1 : -1,
+          cx + 1 < w ? cur + 1 : -1,
+          cy > 0 ? cur - w : -1,
+          cy + 1 < h ? cur + w : -1,
+        ];
+        for (const nb of nbs) {
+          if (nb >= 0 && !visited[nb] && labels[nb] === lbl) {
+            visited[nb] = 1;
+            q.push(nb);
+          }
+        }
+      }
+      comps.push(comp);
+      if (comp.length > maxLen) maxLen = comp.length;
+    }
+    const otherLbl = lbl === 1 ? 2 : 1;
+    for (const c of comps) {
+      if (c.length < maxLen * 0.12) {
+        for (const idx of c) labels[idx] = otherLbl;
       }
     }
   }

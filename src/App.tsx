@@ -1087,28 +1087,16 @@ export default function App() {
               });
               return resolved;
             } catch {
-              const browserViews = await synthesizeBrowserTurnaroundCutouts(
-                frontForSynth,
-                angles,
-                recognition?.estimatedDepthRatio ?? 0.56,
-                recognition,
-              );
               setSynthNotice(
-                'Synthesized HD 768px Depth-Anything-V2 3D-projected turnaround views (free GPU quota cooling down). Click Generate 3D Model to sculpt your full 360° PBR .GLB!',
+                'Free HF ZeroGPU multi-view quota is currently exhausted — connect your Colab Pro GPU worker in Settings (Qwen-Image-Edit) or retry after ZeroGPU resets.',
               );
               setTurnaround((prev) => {
                 const next = { ...prev };
                 for (const a of angles) {
-                  const imgUrl = browserViews[a] || frontForSynth;
-                  resolved[a] = imgUrl;
                   next[a] = {
-                    rawUrl: imgUrl,
-                    cutoutUrl: imgUrl,
-                    depthUrl: null,
-                    status: 'ready',
-                    source: 'local_estimated',
-                    modelUsed: 'Depth-Anything-V2 HD 3D',
-                    error: null,
+                    ...next[a],
+                    status: 'error',
+                    error: 'Free HF ZeroGPU quota exhausted. Connect Colab Pro GPU in Settings or retry shortly.',
                   };
                 }
                 return next;
