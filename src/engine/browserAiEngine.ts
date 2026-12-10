@@ -1332,7 +1332,7 @@ async function runSingleMvAdapterCall(
           const tctx = tc.getContext('2d', { willReadFrequently: true })!;
           tctx.drawImage(vImg, 0, 0);
           const idata = tctx.getImageData(0, 0, vImg.width, vImg.height);
-          stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 26);
+          stripWhiteStudioBg(idata.data, vImg.width, vImg.height, 18);
           tctx.putImageData(idata, 0, 0);
           views[angle] = tc.toDataURL('image/png');
         } finally {
@@ -1371,9 +1371,32 @@ async function compositeSideBySideCutouts(urls: string[], size = 768): Promise<s
 }
 
 /**
+ * Desaturates red/orange poster edge spill on foreground cutouts before sending to MV-Adapter
+ * so MV-Adapter does not amplify edge tint into red stripes.
+ */
+async function desaturateRedEdgeSpill(cutoutDataUrl: string): Promise<string> {
+  const img = await loadImageElement(cutoutDataUrl);
+  const cv = document.createElement('canvas');
+  cv.width = img.width;
+  cv.height = img.height;
+  const ctx = cv.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(img, 0, 0);
+  const idata = ctx.getImageData(0, 0, cv.width, cv.height);
+  const d = idata.data;
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] > 20 && d[i] > d[i + 1] + 24 && d[i] > d[i + 2] + 24) {
+      const avg = Math.round((d[i] + d[i + 1] + d[i + 2]) / 3);
+      d[i] = d[i + 1] = d[i + 2] = avg;
+    }
+  }
+  ctx.putImageData(idata, 0, 0);
+  return cv.toDataURL('image/png');
+}
+
+/**
  * Generates high-resolution 768×768 coherent 360° turnaround views (Back 180°, Left 90°, Right -90°)
  * using VAST-AI/MV-Adapter-I2MV-SDXL (from the creators of Tripo3D — 100% free Hugging Face GPU, CORS-enabled!).
- * For multi-character scenes (2+ detected subjects), isolates each character first so side/back views stay crisp and separated.
+ * Preserves overlapping multi-character compositions cleanly without slicing shoulders, and strips red edge spill.
  */
 export async function runBrowserMvAdapterMultiView(
   cutoutDataUrl: string,
@@ -1386,63 +1409,20 @@ export async function runBrowserMvAdapterMultiView(
   source: 'ai_synthesized';
   modelUsed: string;
 }> {
-  const subjects = (recognition?.detectedSubjects ?? []).filter((s) => s && s.name);
-
-  // Multi-character mode: synthesize each character cleanly on its own and composite side-by-side!
-  if (subjects.length >= 2) {
-    try {
-      const isolated = await isolateBrowserSubjects(cutoutDataUrl, subjects.slice(0, 2));
-      if (isolated.length >= 2) {
-        const perCharViews = await Promise.all(
-          isolated.map((item, idx) =>
-            runSingleMvAdapterCall(
-              item.cutoutUrl,
-              angles,
-              `${item.subj.name}, ${item.subj.role || ''}, single character 3D turnaround, matching outfit, crisp neutral studio lighting, high quality`.slice(0, 320),
-              (Number.isFinite(seed) ? seed : 42) + idx,
-            ),
-          ),
-        );
-        const combined: Partial<Record<'back' | 'left' | 'right', string>> = {};
-        for (const angle of angles) {
-          const imgsForAngle =
-            angle === 'back'
-              ? [perCharViews[1]?.back, perCharViews[0]?.back].filter((u): u is string => Boolean(u))
-              : angle === 'left'
-                ? [perCharViews[1]?.left, perCharViews[0]?.left].filter((u): u is string => Boolean(u))
-                : [perCharViews[0]?.right, perCharViews[1]?.right].filter((u): u is string => Boolean(u));
-          if (imgsForAngle.length >= 2) {
-            combined[angle] = await compositeSideBySideCutouts(imgsForAngle, 768);
-          } else if (imgsForAngle.length === 1) {
-            combined[angle] = imgsForAngle[0];
-          }
-        }
-        if (Object.keys(combined).length > 0) {
-          return {
-            views: combined,
-            source: 'ai_synthesized',
-            modelUsed: 'MV-Adapter HD (Split Subjects)',
-          };
-        }
-      }
-    } catch {
-      // Fall back to unified MV-Adapter call if split fails
-    }
-  }
-
+  const cleanFront = await desaturateRedEdgeSpill(cutoutDataUrl);
   const mvPrompt = [
     recognition?.subjectName,
     recognition?.subjectClass,
     (recognition?.materialPalette ?? []).slice(0, 4).join(', '),
     recognition?.backViewDescription,
     userPrompt.trim(),
-    'consistent 3D character turnaround, matching outfits and pose, crisp studio lighting, high quality',
+    'consistent 3D character turnaround, matching outfits and pose, crisp neutral studio lighting, high quality',
   ]
     .filter((s) => typeof s === 'string' && s.trim().length > 0)
     .join(', ')
     .slice(0, 340);
 
-  const views = await runSingleMvAdapterCall(cutoutDataUrl, angles, mvPrompt, seed);
+  const views = await runSingleMvAdapterCall(cleanFront, angles, mvPrompt, seed);
   return {
     views,
     source: 'ai_synthesized',
