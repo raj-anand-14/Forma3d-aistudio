@@ -3826,37 +3826,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Default Empty-State Forma3D Logo Overlay when no image/model is loaded */}
-          {!hasLoadedModel && !hasCustomPhoto && !isGenerating && (
-            <div className="absolute inset-0 z-20 pointer-events-none flex flex-col items-center justify-center p-6 select-none">
-              <div className="flex flex-col items-center gap-4 text-center max-w-sm">
-                <div className="w-24 h-24 rounded-3xl bg-gradient-to-br from-[#161c29] to-[#0d111a] border border-teal-400/25 shadow-[0_0_50px_rgba(45,212,191,0.12)] flex items-center justify-center">
-                  <svg viewBox="0 0 80 80" className="w-14 h-14" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M40 8L68 24V56L40 72L12 56V24L40 8Z" stroke="url(#f3d_grad)" strokeWidth="2.5" strokeLinejoin="round" />
-                    <path d="M40 8V40M40 40L68 24M40 40L12 24M40 40V72" stroke="url(#f3d_grad)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" strokeOpacity="0.85" />
-                    <circle cx="40" cy="40" r="5" fill="#2dd4bf" />
-                    <circle cx="40" cy="8" r="2.5" fill="#38bdf8" />
-                    <circle cx="68" cy="24" r="2.5" fill="#38bdf8" />
-                    <circle cx="12" cy="24" r="2.5" fill="#38bdf8" />
-                    <circle cx="40" cy="72" r="2.5" fill="#2dd4bf" />
-                    <defs>
-                      <linearGradient id="f3d_grad" x1="12" y1="8" x2="68" y2="72" gradientUnits="userSpaceOnUse">
-                        <stop stopColor="#2dd4bf" />
-                        <stop offset="1" stopColor="#38bdf8" />
-                      </linearGradient>
-                    </defs>
-                  </svg>
-                </div>
-                <div>
-                  <div className="text-lg font-semibold tracking-tight text-white">Forma3D Studio</div>
-                  <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-                    1. Drop or click to upload an image &rarr; 2. Remove BG &amp; Crop &rarr; 3. Check people (if multi-person) &rarr; 4. Synthesize 4 Views &rarr; 5. Generate 3D Model
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-
           {/* Step-by-step 2D Prep + 4-View Turnaround Studio Overlay before user clicks Generate 3D Model */}
           {hasCustomPhoto && !customModelGenerated && !isGenerating && genMode !== 'text' && frontImage && (
             <div className="absolute inset-0 z-30 bg-[#141720] flex flex-col items-center justify-center p-5 pt-16 pb-10 overflow-y-auto select-none">
