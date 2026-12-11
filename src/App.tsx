@@ -2767,6 +2767,27 @@ export default function App() {
                             onClick={() => {
                               setSplitSubjectsWithAi(true);
                               setCheckPeopleOpen(true);
+                              const rawSrc = editedFrontImage || frontImage;
+                              if (rawSrc) {
+                                if (!imgSettings.neuralCutoutUrl) {
+                                  void runNeuralRemoveBgRequest(rawSrc).then((rmbg) => {
+                                    if (!rmbg) return;
+                                    setImgSettings((s) => ({
+                                      ...s,
+                                      bgRemoved: true,
+                                      maskMode: 'ai_foreground',
+                                      neuralCutoutUrl: rmbg.cutoutDataUrl,
+                                    }));
+                                    setTurnaround((prev) => ({
+                                      ...prev,
+                                      front: { ...prev.front, cutoutUrl: rmbg.cutoutDataUrl, status: 'ready' },
+                                    }));
+                                  });
+                                }
+                                if ((recognition?.detectedSubjects?.length ?? 0) < 2) {
+                                  void analyzeUploadedImage(rawSrc);
+                                }
+                              }
                             }}
                             className={`px-2 py-0.5 rounded-md text-[11px] font-medium border transition ${
                               verifiedPersonCutouts && verifiedPersonCutouts.length >= 2
@@ -4235,8 +4256,9 @@ export default function App() {
 
       <CheckPeopleModal
         open={checkPeopleOpen}
+        isPreparing={isRemovingBg || isAnalyzingImage}
         cutoutDataUrl={imgSettings.neuralCutoutUrl || editedFrontImage || frontImage}
-        detectedSubjects={imgSettings.aiRecognition?.detectedSubjects ?? []}
+        detectedSubjects={recognition?.detectedSubjects ?? imgSettings.aiRecognition?.detectedSubjects ?? []}
         onClose={() => setCheckPeopleOpen(false)}
         onApply={(isolated) => {
           setVerifiedPersonCutouts(isolated);

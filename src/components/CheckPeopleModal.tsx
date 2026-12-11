@@ -9,6 +9,7 @@ import type { DetectedSceneSubject } from '../types/studio';
 
 interface CheckPeopleModalProps {
   open: boolean;
+  isPreparing?: boolean;
   cutoutDataUrl: string | null;
   detectedSubjects: DetectedSceneSubject[];
   onClose: () => void;
@@ -23,6 +24,7 @@ const PERSON_COLORS: Array<{ dot: string; rgb: [number, number, number]; label: 
 
 export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   open,
+  isPreparing = false,
   cutoutDataUrl,
   detectedSubjects,
   onClose,
@@ -36,7 +38,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (!open || !cutoutDataUrl) return;
+    if (!open || isPreparing || !cutoutDataUrl) return;
     let cancelled = false;
     setLoading(true);
     setUndoStack([]);
@@ -53,7 +55,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, cutoutDataUrl, detectedSubjects]);
+  }, [open, isPreparing, cutoutDataUrl, detectedSubjects]);
 
   const drawOverlay = useCallback((m: PersonAssignmentMap) => {
     const cv = canvasRef.current;
@@ -112,7 +114,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
       const sr = rgba[seedIdx * 4];
       const sg = rgba[seedIdx * 4 + 1];
       const sb = rgba[seedIdx * 4 + 2];
-      const maxR = Math.max(36, Math.round(Math.max(w, h) * 0.16));
+      const maxR = Math.max(24, Math.round(Math.max(w, h) * 0.08));
       const maxR2 = maxR * maxR;
 
       const visited = new Uint8Array(w * h);
@@ -141,12 +143,10 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
           const ny = (nb - nx) / w;
           if ((nx - cx) ** 2 + (ny - cy) ** 2 > maxR2) continue;
 
-          // Stay within the clicked person's existing region & stop at strong color/luminance boundaries
-          const sameOldLabel = labels[nb] === seedLabel;
+          // Tight edge-stopping color region fill so clicking a part only flips that anatomical/clothing piece
           const stepDiff = Math.hypot(rgba[np] - cr, rgba[np + 1] - cg, rgba[np + 2] - cb);
           const seedDiff = Math.hypot(rgba[np] - sr, rgba[np + 1] - sg, rgba[np + 2] - sb);
-          const d2 = (nx - cx) ** 2 + (ny - cy) ** 2;
-          if ((sameOldLabel && (stepDiff < 42 || d2 < 256)) || seedDiff < 38) {
+          if (labels[nb] === seedLabel && stepDiff <= 18 && seedDiff <= 28) {
             visited[nb] = 1;
             nextLabels[nb] = activePerson;
             q.push(nb);
@@ -211,8 +211,10 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
 
         <div className="px-5 py-2">
           <div className="relative flex items-center justify-center rounded-xl bg-[#0d1017] border border-white/10 overflow-hidden min-h-[300px] max-h-[420px]">
-            {loading ? (
-              <span className="text-xs text-slate-400">Detecting people &amp; depth layers...</span>
+            {isPreparing || loading ? (
+              <span className="text-xs text-slate-400">
+                {isPreparing ? 'Removing background & detecting people...' : 'Mapping people & depth layers...'}
+              </span>
             ) : (
               <canvas
                 ref={canvasRef}
