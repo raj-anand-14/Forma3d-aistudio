@@ -668,9 +668,12 @@ export async function computePersonAssignmentMap(
         const p4 = idx * 4;
         const lum = (rgba[p4] + rgba[p4 + 1] + rgba[p4 + 2]) / 3;
         const bgDepth = meanDepths[bgS];
+        const fgDepth = meanDepths[fgS];
+        const midDepth = (bgDepth + fgDepth) * 0.5;
         const belongsToFg =
-          dVal >= bgDepth + 14 ||
-          (y < h * 0.65 && tex > 34 && lum > 76 && dVal >= bgDepth - 4);
+          y > h * 0.72
+            ? dVal >= midDepth + 18
+            : dVal >= bgDepth + 12 || (y < h * 0.72 && tex > 34 && lum > 72 && dVal >= bgDepth - 6);
         labels[idx] = (belongsToFg ? fgS : bgS) + 1;
       } else {
         // Nearest subject center fallback for stray edge pixels
@@ -691,7 +694,39 @@ export async function computePersonAssignmentMap(
     }
   }
 
-  // Smooth out disconnected label islands (< 12% of that person's main component) so e.g. bright leg prints don't flip person
+  // 2 passes of 9x9 spatial majority smoothing over opaque foreground pixels
+  for (let pass = 0; pass < 2; pass++) {
+    const next = new Uint8Array(labels);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (labels[i] === 0) continue;
+        const counts = [0, 0, 0, 0];
+        for (let dy = -4; dy <= 4; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= h) continue;
+          for (let dx = -4; dx <= 4; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= w) continue;
+            const l = labels[ny * w + nx];
+            if (l > 0) counts[l]++;
+          }
+        }
+        let bestL = labels[i];
+        let bestC = 0;
+        for (let l = 1; l <= 3; l++) {
+          if (counts[l] > bestC) {
+            bestC = counts[l];
+            bestL = l;
+          }
+        }
+        next[i] = bestL;
+      }
+    }
+    labels.set(next);
+  }
+
+  // Smooth out disconnected label islands (< 20% of that person's main component)
   for (let lbl = 1; lbl <= subjects.length; lbl++) {
     const visited = new Uint8Array(w * h);
     const comps: number[][] = [];
@@ -723,7 +758,7 @@ export async function computePersonAssignmentMap(
     }
     const otherLbl = lbl === 1 ? 2 : 1;
     for (const c of comps) {
-      if (c.length < maxLen * 0.12) {
+      if (c.length < maxLen * 0.2) {
         for (const idx of c) labels[idx] = otherLbl;
       }
     }
