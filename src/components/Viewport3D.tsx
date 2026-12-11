@@ -855,71 +855,60 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     if (!scene) return;
 
     if (!idleCrystalRef.current) {
-      const crystalGrp = new THREE.Group();
-      crystalGrp.name = 'Forma3D_Idle_Crystal';
+      const cubeGrp = new THREE.Group();
+      cubeGrp.name = 'Forma3D_Idle_Cube_Logo';
 
-      // Sleek chamfered dual-tone faceted crystal prism (mint/cyan left + royal-indigo right + cobalt lower diamond)
-      const leftGeo = new THREE.CylinderGeometry(0.42, 0.36, 0.22, 6, 1);
-      leftGeo.rotateX(Math.PI / 2);
-      leftGeo.scale(0.62, 1.48, 0.92);
-      const leftMat = new THREE.MeshStandardMaterial({
-        color: 0x5eead4,
-        emissive: 0x0f766e,
-        emissiveIntensity: 0.3,
-        roughness: 0.24,
-        metalness: 0.18,
-        flatShading: true,
+      // Sleek dark metallic beveled outer cube + glowing teal/cyan wireframe edges & inner core
+      const outerGeo = new THREE.BoxGeometry(0.92, 0.92, 0.92);
+      const outerMat = new THREE.MeshStandardMaterial({
+        color: 0x131926,
+        emissive: 0x0f172a,
+        emissiveIntensity: 0.45,
+        roughness: 0.25,
+        metalness: 0.65,
+        transparent: true,
+        opacity: 0.92,
       });
-      const leftMesh = new THREE.Mesh(leftGeo, leftMat);
-      leftMesh.position.set(-0.14, 0.22, 0.04);
-      leftMesh.rotation.y = -0.22;
-      crystalGrp.add(leftMesh);
+      const outerMesh = new THREE.Mesh(outerGeo, outerMat);
+      cubeGrp.add(outerMesh);
 
-      // Right royal-indigo beveled slab
-      const rightGeo = new THREE.CylinderGeometry(0.4, 0.34, 0.22, 6, 1);
-      rightGeo.rotateX(Math.PI / 2);
-      rightGeo.scale(0.56, 1.38, 0.88);
-      const rightMat = new THREE.MeshStandardMaterial({
-        color: 0x6366f1,
-        emissive: 0x312e81,
-        emissiveIntensity: 0.32,
-        roughness: 0.26,
-        metalness: 0.24,
-        flatShading: true,
+      const edgeLine = new THREE.LineSegments(
+        new THREE.EdgesGeometry(outerGeo),
+        new THREE.LineBasicMaterial({ color: 0x2dd4bf, transparent: true, opacity: 0.95 }),
+      );
+      outerMesh.add(edgeLine);
+
+      // Inner glowing cyan core cube
+      const coreGeo = new THREE.BoxGeometry(0.36, 0.36, 0.36);
+      const coreMat = new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x2dd4bf,
+        emissiveIntensity: 0.95,
+        roughness: 0.15,
+        metalness: 0.2,
       });
-      const rightMesh = new THREE.Mesh(rightGeo, rightMat);
-      rightMesh.position.set(0.16, 0.18, -0.05);
-      rightMesh.rotation.y = 0.32;
-      crystalGrp.add(rightMesh);
+      const coreMesh = new THREE.Mesh(coreGeo, coreMat);
+      coreMesh.rotation.set(Math.PI / 4, Math.PI / 4, 0);
+      cubeGrp.add(coreMesh);
 
-      // Lower cobalt faceted wedge
-      const botGeo = new THREE.OctahedronGeometry(0.36, 0);
-      botGeo.scale(0.68, 0.88, 0.42);
-      const botMat = new THREE.MeshStandardMaterial({
-        color: 0x3b82f6,
-        emissive: 0x1e3a8a,
-        emissiveIntensity: 0.32,
-        roughness: 0.26,
-        metalness: 0.22,
-        flatShading: true,
-      });
-      const botMesh = new THREE.Mesh(botGeo, botMat);
-      botMesh.position.set(0.03, -0.34, 0.0);
-      crystalGrp.add(botMesh);
-
-      // Crisp faceted wireframe edge highlights
-      for (const m of [leftMesh, rightMesh, botMesh]) {
-        const edgeLine = new THREE.LineSegments(
-          new THREE.EdgesGeometry(m.geometry, 14),
-          new THREE.LineBasicMaterial({ color: 0xa5f3fc, transparent: true, opacity: 0.55 }),
-        );
-        m.add(edgeLine);
+      // Corner vertex nodes for CAD/3D-studio precision look
+      const nodeGeo = new THREE.SphereGeometry(0.038, 12, 12);
+      const nodeMat = new THREE.MeshBasicMaterial({ color: 0x5eead4 });
+      const h = 0.46;
+      for (const sx of [-h, h]) {
+        for (const sy of [-h, h]) {
+          for (const sz of [-h, h]) {
+            const node = new THREE.Mesh(nodeGeo, nodeMat);
+            node.position.set(sx, sy, sz);
+            cubeGrp.add(node);
+          }
+        }
       }
 
-      crystalGrp.position.set(0, 1.48, 0);
-      crystalGrp.rotation.y = 0.38;
-      scene.add(crystalGrp);
-      idleCrystalRef.current = crystalGrp;
+      cubeGrp.position.set(0, 1.32, 0);
+      cubeGrp.rotation.set(0.35, 0.68, 0);
+      scene.add(cubeGrp);
+      idleCrystalRef.current = cubeGrp;
     }
 
     idleCrystalRef.current.visible = !modelGroup && !isGenerating;
