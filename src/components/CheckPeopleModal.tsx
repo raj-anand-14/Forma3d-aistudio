@@ -3,7 +3,6 @@ import { X, Undo2, RotateCcw, Check, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   computePersonAssignmentMap,
   buildCutoutsFromPersonMap,
-  renderPersonSegmentationPreview,
   getBrowserGeminiKey,
   setBrowserGeminiKey,
   type PersonAssignmentMap,
@@ -75,19 +74,55 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   const drawOverlay = useCallback((m: PersonAssignmentMap) => {
     const cv = canvasRef.current;
     if (!cv) return;
-    if (cv.width !== m.width || cv.height !== m.height) {
-      cv.width = m.width;
-      cv.height = m.height;
+    const { width: w, height: h, rgba, labels } = m;
+    if (cv.width !== w || cv.height !== h) {
+      cv.width = w;
+      cv.height = h;
     }
     const ctx = cv.getContext('2d');
     if (!ctx) return;
-    const overlayUrl = renderPersonSegmentationPreview(m);
-    const img = new Image();
-    img.onload = () => {
-      ctx.clearRect(0, 0, cv.width, cv.height);
-      ctx.drawImage(img, 0, 0, cv.width, cv.height);
-    };
-    img.src = overlayUrl;
+    const out = ctx.createImageData(w, h);
+    const dst = out.data;
+    const pal: Array<[number, number, number]> = [
+      [0, 180, 216],
+      [232, 93, 36],
+      [139, 92, 246],
+    ];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const p = i * 4;
+        const lbl = labels[i];
+        const a = rgba[p + 3];
+        if (lbl === 0 || a < 40) continue;
+        const [cr, cg, cb] = pal[Math.min(pal.length - 1, lbl - 1)];
+        const isEdge =
+          x === 0 ||
+          x === w - 1 ||
+          y === 0 ||
+          y === h - 1 ||
+          labels[i - 1] !== lbl ||
+          labels[i + 1] !== lbl ||
+          labels[i - w] !== lbl ||
+          labels[i + w] !== lbl ||
+          (x > 1 && labels[i - 2] !== lbl) ||
+          (x < w - 2 && labels[i + 2] !== lbl) ||
+          (y > 1 && labels[i - 2 * w] !== lbl) ||
+          (y < h - 2 && labels[i + 2 * w] !== lbl);
+        if (isEdge) {
+          dst[p] = cr;
+          dst[p + 1] = cg;
+          dst[p + 2] = cb;
+          dst[p + 3] = a;
+        } else {
+          dst[p] = Math.round(rgba[p] * 0.64 + cr * 0.36);
+          dst[p + 1] = Math.round(rgba[p + 1] * 0.64 + cg * 0.36);
+          dst[p + 2] = Math.round(rgba[p + 2] * 0.64 + cb * 0.36);
+          dst[p + 3] = a;
+        }
+      }
+    }
+    ctx.putImageData(out, 0, 0);
   }, []);
 
   useEffect(() => {
