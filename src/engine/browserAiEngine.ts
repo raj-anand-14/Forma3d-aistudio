@@ -679,6 +679,9 @@ export async function computePersonAssignmentMap(
         const fgDepth = meanDepths[fgS];
         const midDepth = (bgDepth + fgDepth) * 0.5;
         const relY = (y - minY) / Math.max(1, maxY - minY);
+        const relX = (x - minX) / Math.max(1, bw);
+        const inFgShoulderCollar =
+          relY >= 0.22 && relY <= 0.42 && (fgS > bgS ? relX >= 0.44 : relX <= 0.56);
         const belongsToFg =
           relY > 0.75
             ? dVal >= midDepth + 10 || (fgS > bgS ? x >= minX + bw * 0.46 : x <= minX + bw * 0.54)
@@ -686,7 +689,9 @@ export async function computePersonAssignmentMap(
               ? (tex > 18 && lum > 44 && dVal >= bgDepth - 6) ||
                 dVal >= midDepth + 6 ||
                 (fgS > bgS ? x >= minX + bw * 0.48 : x <= minX + bw * 0.52)
-              : dVal >= bgDepth + 8 || (tex > 22 && lum > 46 && dVal >= bgDepth - 10);
+              : dVal >= bgDepth + 8 ||
+                (tex > 22 && lum > 46 && dVal >= bgDepth - 10) ||
+                (inFgShoulderCollar && dVal >= bgDepth - 4);
         labels[idx] = (belongsToFg ? fgS : bgS) + 1;
       } else {
         // Nearest subject center fallback for stray edge pixels
