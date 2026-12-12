@@ -393,15 +393,15 @@ export async function computePersonAssignmentMap(
     depthGrid = null;
   }
 
-  // Keep tight bounding boxes (no leftward padX that swallows adjacent arms)
+  const padX = Math.round(bw * 0.14);
   const rects = subjects.map((subj, idx) => {
     const b = subj.bbox;
     if (Array.isArray(b) && b.length === 4 && b[2] > b[0] && b[3] > b[1]) {
       const scale = Math.max(b[0], b[1], b[2], b[3]) > 1.5 ? 1000 : 1;
       const y0 = Math.max(0, Math.floor((b[0] / scale) * h));
-      const x0 = Math.max(0, Math.floor((b[1] / scale) * w));
+      const x0 = Math.max(0, Math.floor((b[1] / scale) * w) - (idx > 0 ? padX : 0));
       const y1 = Math.min(h - 1, Math.ceil((b[2] / scale) * h));
-      const x1 = Math.min(w - 1, Math.ceil((b[3] / scale) * w));
+      const x1 = Math.min(w - 1, Math.ceil((b[3] / scale) * w) + (idx < subjects.length - 1 ? padX : 0));
       if (x1 - x0 >= 24 && y1 - y0 >= 24) return { x0, y0, x1, y1 };
     }
     const n = subjects.length;
@@ -410,191 +410,167 @@ export async function computePersonAssignmentMap(
     return { x0, y0: minY, x1, y1: maxY };
   });
 
-  // Downsample to a fast ~240px working grid for edge-aware geodesic segmentation
-  const maxGrid = 240;
-  const gScale = Math.min(1, maxGrid / Math.max(w, h));
-  const gw = Math.max(32, Math.round(w * gScale));
-  const gh = Math.max(32, Math.round(h * gScale));
-  const gTotal = gw * gh;
-
-  const gAlpha = new Uint8Array(gTotal);
-  const gR = new Uint8Array(gTotal);
-  const gG = new Uint8Array(gTotal);
-  const gB = new Uint8Array(gTotal);
-  const gDepth = new Uint8Array(gTotal);
-
-  for (let gy = 0; gy < gh; gy++) {
-    const sy = Math.min(h - 1, Math.floor((gy + 0.5) / gScale));
-    const dy = depthGrid && dh > 0 ? Math.min(dh - 1, Math.floor((sy / h) * dh)) : 0;
-    for (let gx = 0; gx < gw; gx++) {
-      const sx = Math.min(w - 1, Math.floor((gx + 0.5) / gScale));
-      const si = (sy * w + sx) * 4;
-      const gi = gy * gw + gx;
-      gAlpha[gi] = rgba[si + 3];
-      gR[gi] = rgba[si];
-      gG[gi] = rgba[si + 1];
-      gB[gi] = rgba[si + 2];
-      gDepth[gi] =
-        depthGrid && dw > 0 ? depthGrid[dy * dw + Math.min(dw - 1, Math.floor((sx / w) * dw))] : 128;
-    }
-  }
-
-  // Multi-source Dijkstra (binary min-heap) seeded from non-overlapping pixels
-  const dist = new Float32Array(gTotal).fill(Infinity);
-  const gLabels = new Uint8Array(gTotal);
-
-  const heapIdx: number[] = [];
-  const heapDist: number[] = [];
-  const pushHeap = (idx: number, d: number) => {
-    let i = heapIdx.length;
-    heapIdx.push(idx);
-    heapDist.push(d);
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (heapDist[p] <= d) break;
-      heapIdx[i] = heapIdx[p];
-      heapDist[i] = heapDist[p];
-      i = p;
-    }
-    heapIdx[i] = idx;
-    heapDist[i] = d;
-  };
-  const popHeap = (): number => {
-    const top = heapIdx[0];
-    const lastIdx = heapIdx.pop()!;
-    const lastD = heapDist.pop()!;
-    if (heapIdx.length > 0) {
-      let i = 0;
-      const len = heapIdx.length;
-      while (true) {
-        let smallest = i;
-        const l = i * 2 + 1;
-        const r = l + 1;
-        if (l < len && heapDist[l] < lastD) smallest = l;
-        if (r < len && heapDist[r] < (smallest === i ? lastD : heapDist[smallest])) smallest = r;
-        if (smallest === i) break;
-        heapIdx[i] = heapIdx[smallest];
-        heapDist[i] = heapDist[smallest];
-        i = smallest;
-      }
-      heapIdx[i] = lastIdx;
-      heapDist[i] = lastD;
-    }
-    return top;
-  };
-
-  for (let gy = 0; gy < gh; gy++) {
-    const sy = Math.min(h - 1, Math.floor((gy + 0.5) / gScale));
-    for (let gx = 0; gx < gw; gx++) {
-      const gi = gy * gw + gx;
-      if (gAlpha[gi] < 40) continue;
-      const sx = Math.min(w - 1, Math.floor((gx + 0.5) / gScale));
-      const hits: number[] = [];
-      for (let s = 0; s < rects.length; s++) {
-        const r = rects[s];
-        if (sx >= r.x0 && sx <= r.x1 && sy >= r.y0 && sy <= r.y1) hits.push(s);
-      }
-      if (hits.length === 1) {
-        gLabels[gi] = hits[0] + 1;
-        dist[gi] = 0;
-        pushHeap(gi, 0);
+  const meanDepths = rects.map((r, idx) => {
+    if (!depthGrid || dw <= 0 || dh <= 0) return 128;
+    let sum = 0, cnt = 0;
+    for (let y = r.y0; y <= r.y1; y += 2) {
+      const dy = Math.min(dh - 1, Math.floor((y / h) * dh));
+      for (let x = r.x0; x <= r.x1; x += 2) {
+        if (rgba[(y * w + x) * 4 + 3] < 120) continue;
+        const inOther = rects.some((o, oi) => oi !== idx && x >= o.x0 && x <= o.x1 && y >= o.y0 && y <= o.y1);
+        if (inOther) continue;
+        const dx = Math.min(dw - 1, Math.floor((x / w) * dw));
+        sum += depthGrid[dy * dw + dx];
+        cnt++;
       }
     }
-  }
+    return cnt > 20 ? sum / cnt : 128;
+  });
 
-  // Fallback seed at each subject's bbox center if a subject was 100% overlapped
-  for (let s = 0; s < rects.length; s++) {
-    const lbl = s + 1;
-    let hasSeed = false;
-    for (let i = 0; i < gTotal; i++) {
-      if (gLabels[i] === lbl) { hasSeed = true; break; }
-    }
-    if (!hasSeed) {
-      const cx = Math.min(gw - 1, Math.max(0, Math.round(((rects[s].x0 + rects[s].x1) * 0.5) * gScale)));
-      const cy = Math.min(gh - 1, Math.max(0, Math.round(((rects[s].y0 + rects[s].y1) * 0.5) * gScale)));
-      const gi = cy * gw + cx;
-      gLabels[gi] = lbl;
-      dist[gi] = 0;
-      pushHeap(gi, 0);
-    }
-  }
-
-  const dirs = [
-    [-1, 0, 1.0],
-    [1, 0, 1.0],
-    [0, -1, 1.0],
-    [0, 1, 1.0],
-    [-1, -1, 1.414],
-    [1, -1, 1.414],
-    [-1, 1, 1.414],
-    [1, 1, 1.414],
-  ];
-
-  while (heapIdx.length > 0) {
-    const cur = popHeap();
-    const curD = dist[cur];
-    const curLbl = gLabels[cur];
-    const cx = cur % gw;
-    const cy = (cur - cx) / gw;
-
-    for (let k = 0; k < dirs.length; k++) {
-      const nx = cx + dirs[k][0];
-      const ny = cy + dirs[k][1];
-      if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
-      const ni = ny * gw + nx;
-      if (gAlpha[ni] < 40) continue;
-
-      const colorDiff =
-        (Math.abs(gR[cur] - gR[ni]) + Math.abs(gG[cur] - gG[ni]) + Math.abs(gB[cur] - gB[ni])) / 3;
-      const depthDiff = Math.abs(gDepth[cur] - gDepth[ni]);
-      // Strong barrier across color & depth edges keeps sleeves and arms attached to their own torso
-      const stepCost = dirs[k][2] * (1.0 + colorDiff * 0.22 + depthDiff * 0.45);
-      const nextD = curD + stepCost;
-      if (nextD < dist[ni]) {
-        dist[ni] = nextD;
-        gLabels[ni] = curLbl;
-        pushHeap(ni, nextD);
-      }
-    }
-  }
-
-  // Upsample geodesic labels back to full resolution
   const labels = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) {
-    const gy = Math.min(gh - 1, Math.floor(y * gScale));
+    const dy = depthGrid && dh > 0 ? Math.min(dh - 1, Math.floor((y / h) * dh)) : 0;
     for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      if (rgba[i * 4 + 3] < 40) continue;
-      const gx = Math.min(gw - 1, Math.floor(x * gScale));
-      labels[i] = gLabels[gy * gw + gx] || 1;
+      const idx = y * w + x;
+      if (rgba[idx * 4 + 3] < 40) continue;
+      const candidates: number[] = [];
+      for (let s = 0; s < rects.length; s++) {
+        const r = rects[s];
+        if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) candidates.push(s);
+      }
+      if (candidates.length === 1) {
+        labels[idx] = candidates[0] + 1;
+      } else if (candidates.length > 1) {
+        const dVal = depthGrid && dw > 0 ? depthGrid[dy * dw + Math.min(dw - 1, Math.floor((x / w) * dw))] : 128;
+        let fgS = candidates[0];
+        let bgS = candidates[1];
+        if (subjects[bgS].depthLayer === 'foreground' || (subjects[fgS].depthLayer !== 'foreground' && meanDepths[bgS] > meanDepths[fgS])) {
+          fgS = candidates[1];
+          bgS = candidates[0];
+        }
+        let minL = 255, maxL = 0;
+        for (let oy = -2; oy <= 2; oy++) {
+          const ny = y + oy;
+          if (ny < 0 || ny >= h) continue;
+          for (let ox = -2; ox <= 2; ox++) {
+            const nx = x + ox;
+            if (nx < 0 || nx >= w) continue;
+            const np = (ny * w + nx) * 4;
+            if (rgba[np + 3] < 40) continue;
+            const l = (rgba[np] + rgba[np + 1] + rgba[np + 2]) / 3;
+            if (l < minL) minL = l;
+            if (l > maxL) maxL = l;
+          }
+        }
+        const tex = maxL - minL;
+        const p4 = idx * 4;
+        const lum = (rgba[p4] + rgba[p4 + 1] + rgba[p4 + 2]) / 3;
+        const bgDepth = meanDepths[bgS];
+        const fgDepth = meanDepths[fgS];
+        const midDepth = (bgDepth + fgDepth) * 0.5;
+        const relY = (y - minY) / Math.max(1, maxY - minY);
+        const relX = (x - minX) / Math.max(1, bw);
+        const inBgHeadZone =
+          relY < 0.28 && (fgS > bgS ? relX < 0.44 : relX > 0.56);
+        const inFgShoulderCollar =
+          relY >= 0.22 && relY <= 0.44 && (fgS > bgS ? relX >= 0.42 : relX <= 0.58);
+        const isHighContrastFgSleeve = tex > 24 && lum > 42 && dVal >= bgDepth - 12;
+
+        const belongsToFg = inBgHeadZone
+          ? dVal >= fgDepth - 6
+          : relY > 0.72
+            ? dVal >= midDepth + 8 || (fgS > bgS ? relX >= 0.44 : relX <= 0.56)
+            : relY > 0.56
+              ? isHighContrastFgSleeve ||
+                dVal >= midDepth + 4 ||
+                (fgS > bgS ? relX >= 0.47 : relX <= 0.53)
+              : dVal >= bgDepth + 6 ||
+                isHighContrastFgSleeve ||
+                (inFgShoulderCollar && dVal >= bgDepth - 6);
+        labels[idx] = (belongsToFg ? fgS : bgS) + 1;
+      } else {
+        let bestS = 0;
+        let bestD2 = Infinity;
+        for (let s = 0; s < rects.length; s++) {
+          const r = rects[s];
+          const cx = (r.x0 + r.x1) * 0.5;
+          const cy = (r.y0 + r.y1) * 0.5;
+          const d2 = (x - cx) ** 2 + (y - cy) ** 2;
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            bestS = s;
+          }
+        }
+        labels[idx] = bestS + 1;
+      }
     }
   }
 
-  // 1 pass of 5x5 majority smoothing to clean upsampled edges
-  const next = new Uint8Array(labels);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      if (labels[i] === 0) continue;
-      const counts = [0, 0, 0, 0];
-      for (let dy = -2; dy <= 2; dy++) {
-        const ny = y + dy;
-        if (ny < 0 || ny >= h) continue;
-        for (let dx = -2; dx <= 2; dx++) {
-          const nx = x + dx;
-          if (nx < 0 || nx >= w) continue;
-          const l = labels[ny * w + nx];
-          if (l > 0) counts[l]++;
+  // 2 passes of 9x9 spatial majority smoothing
+  for (let pass = 0; pass < 2; pass++) {
+    const next = new Uint8Array(labels);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (labels[i] === 0) continue;
+        const counts = [0, 0, 0, 0];
+        for (let dy = -4; dy <= 4; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= h) continue;
+          for (let dx = -4; dx <= 4; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= w) continue;
+            const l = labels[ny * w + nx];
+            if (l > 0) counts[l]++;
+          }
+        }
+        let bestL = labels[i], bestC = 0;
+        for (let l = 1; l <= 3; l++) {
+          if (counts[l] > bestC) { bestC = counts[l]; bestL = l; }
+        }
+        next[i] = bestL;
+      }
+    }
+    labels.set(next);
+  }
+
+  // Component island cleanup (< 20% of largest component per label)
+  for (let lbl = 1; lbl <= subjects.length; lbl++) {
+    const visited = new Uint8Array(w * h);
+    const comps: number[][] = [];
+    let maxLen = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (visited[i] || labels[i] !== lbl) continue;
+      const comp: number[] = [];
+      const q: number[] = [i];
+      visited[i] = 1;
+      for (let qh = 0; qh < q.length; qh++) {
+        const cur = q[qh];
+        comp.push(cur);
+        const cx = cur % w, cy = (cur - cx) / w;
+        const nbs = [
+          cx > 0 ? cur - 1 : -1,
+          cx + 1 < w ? cur + 1 : -1,
+          cy > 0 ? cur - w : -1,
+          cy + 1 < h ? cur + w : -1,
+        ];
+        for (const nb of nbs) {
+          if (nb >= 0 && !visited[nb] && labels[nb] === lbl) {
+            visited[nb] = 1;
+            q.push(nb);
+          }
         }
       }
-      let bestL = labels[i], bestC = 0;
-      for (let l = 1; l <= 3; l++) {
-        if (counts[l] > bestC) { bestC = counts[l]; bestL = l; }
+      comps.push(comp);
+      if (comp.length > maxLen) maxLen = comp.length;
+    }
+    const otherLbl = lbl === 1 ? 2 : 1;
+    for (const c of comps) {
+      if (c.length < maxLen * 0.2) {
+        for (const idx of c) labels[idx] = otherLbl;
       }
-      next[i] = bestL;
     }
   }
-  labels.set(next);
 
   return { width: w, height: h, rgba, labels, subjects };
 }
