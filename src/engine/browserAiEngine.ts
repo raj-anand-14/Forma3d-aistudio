@@ -651,16 +651,13 @@ export function buildCutoutsFromPersonMap(
  * semi-transparent cyan/orange masks, crisp 3px outlines, and pill labels.
  */
 export function renderPersonSegmentationPreview(map: PersonAssignmentMap): string {
-  const { width: w, height: h, rgba, labels, subjects } = map;
+  const { width: w, height: h, rgba, labels } = map;
   const palette: Array<{
     fill: [number, number, number];
-    stroke: string;
-    pillBg: string;
-    pillBorder: string;
   }> = [
-    { fill: [0, 180, 216], stroke: '#00b4d8', pillBg: '#90e0ef', pillBorder: '#0096c7' }, // Cyan
-    { fill: [232, 93, 36], stroke: '#e85d24', pillBg: '#ffb49a', pillBorder: '#e85d24' }, // Orange-Red
-    { fill: [139, 92, 246], stroke: '#8b5cf6', pillBg: '#ddd6fe', pillBorder: '#7c3aed' }, // Violet
+    { fill: [0, 180, 216] }, // Cyan
+    { fill: [232, 93, 36] }, // Orange-Red
+    { fill: [139, 92, 246] }, // Violet
   ];
 
   const cv = document.createElement('canvas');
@@ -670,9 +667,6 @@ export function renderPersonSegmentationPreview(map: PersonAssignmentMap): strin
   const out = ctx.createImageData(w, h);
   const dst = out.data;
 
-  // Track top-most point per label for pill tag placement
-  const anchors = subjects.map(() => ({ minX: w, maxX: 0, minY: h }));
-
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = y * w + x;
@@ -681,21 +675,15 @@ export function renderPersonSegmentationPreview(map: PersonAssignmentMap): strin
       const a = rgba[p + 3];
 
       if (lbl === 0 || a < 40) {
-        dst[p] = 255;
-        dst[p + 1] = 255;
-        dst[p + 2] = 255;
-        dst[p + 3] = 255;
+        dst[p] = 0;
+        dst[p + 1] = 0;
+        dst[p + 2] = 0;
+        dst[p + 3] = 0;
         continue;
       }
 
       const sIdx = Math.min(palette.length - 1, lbl - 1);
       const [cr, cg, cb] = palette[sIdx].fill;
-      const anc = anchors[sIdx];
-      if (anc) {
-        if (x < anc.minX) anc.minX = x;
-        if (x > anc.maxX) anc.maxX = x;
-        if (y < anc.minY) anc.minY = y;
-      }
 
       // Check 3px neighborhood for boundary outline
       let isEdge = false;
@@ -715,58 +703,17 @@ export function renderPersonSegmentationPreview(map: PersonAssignmentMap): strin
         dst[p] = cr;
         dst[p + 1] = cg;
         dst[p + 2] = cb;
-        dst[p + 3] = 255;
+        dst[p + 3] = a;
       } else {
-        // Blend original image with 36% semi-transparent mask tint
-        const alpha = a / 255;
-        const sr = rgba[p] * alpha + 255 * (1 - alpha);
-        const sg = rgba[p + 1] * alpha + 255 * (1 - alpha);
-        const sb = rgba[p + 2] * alpha + 255 * (1 - alpha);
-        dst[p] = Math.round(sr * 0.64 + cr * 0.36);
-        dst[p + 1] = Math.round(sg * 0.64 + cg * 0.36);
-        dst[p + 2] = Math.round(sb * 0.64 + cb * 0.36);
-        dst[p + 3] = 255;
+        dst[p] = Math.round(rgba[p] * 0.64 + cr * 0.36);
+        dst[p + 1] = Math.round(rgba[p + 1] * 0.64 + cg * 0.36);
+        dst[p + 2] = Math.round(rgba[p + 2] * 0.64 + cb * 0.36);
+        dst[p + 3] = a;
       }
     }
   }
 
   ctx.putImageData(out, 0, 0);
-
-  // Draw rounded pill label tags near each person's head
-  const fontSize = Math.max(12, Math.round(Math.min(w, h) * 0.024));
-  ctx.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
-  ctx.textBaseline = 'middle';
-
-  subjects.forEach((subj, idx) => {
-    const anc = anchors[idx];
-    if (!anc || anc.minY >= h) return;
-    const pal = palette[Math.min(palette.length - 1, idx)];
-    const text = subj.name || `person ${idx + 1}`;
-    const tw = ctx.measureText(text).width;
-    const padX = Math.round(fontSize * 0.75);
-    const pillW = tw + padX * 2;
-    const pillH = Math.round(fontSize * 1.9);
-
-    // Place left subject's tag to the left of their head, right subject's tag to the right
-    const preferLeft = idx === 0;
-    const rawX = preferLeft
-      ? Math.max(12, anc.minX + (anc.maxX - anc.minX) * 0.12)
-      : Math.min(w - pillW - 12, anc.maxX - pillW - (anc.maxX - anc.minX) * 0.05);
-    const pillX = Math.max(10, Math.min(w - pillW - 10, Math.round(rawX)));
-    const pillY = Math.max(10, Math.round(anc.minY + fontSize * 1.2));
-
-    ctx.beginPath();
-    ctx.roundRect(pillX, pillY, pillW, pillH, 6);
-    ctx.fillStyle = pal.pillBg;
-    ctx.fill();
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = pal.pillBorder;
-    ctx.stroke();
-
-    ctx.fillStyle = '#111827';
-    ctx.fillText(text, pillX + padX, pillY + pillH / 2 + 0.5);
-  });
-
   return cv.toDataURL('image/png');
 }
 
