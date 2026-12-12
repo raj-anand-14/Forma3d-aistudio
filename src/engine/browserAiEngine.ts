@@ -674,8 +674,8 @@ export async function computePersonAssignmentMap(
           y > h * 0.74
             ? dVal >= midDepth + 10
             : y > h * 0.62
-              ? (tex > 26 && lum > 66 && dVal >= bgDepth - 4) || dVal >= midDepth + 14
-              : dVal >= bgDepth + 10 || (tex > 26 && lum > 66 && dVal >= bgDepth - 10);
+              ? (tex > 24 && lum > 54 && dVal >= bgDepth - 4) || dVal >= midDepth + 14
+              : dVal >= bgDepth + 8 || (tex > 22 && lum > 46 && dVal >= bgDepth - 10);
         labels[idx] = (belongsToFg ? fgS : bgS) + 1;
       } else {
         // Nearest subject center fallback for stray edge pixels
