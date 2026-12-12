@@ -2764,29 +2764,30 @@ export default function App() {
                         {(editedFrontImage || frontImage) && (
                           <button
                             type="button"
-                            onClick={() => {
+                            onClick={async () => {
                               setSplitSubjectsWithAi(true);
                               setCheckPeopleOpen(true);
                               const rawSrc = editedFrontImage || frontImage;
-                              if (rawSrc) {
-                                if (!imgSettings.neuralCutoutUrl) {
-                                  void runNeuralRemoveBgRequest(rawSrc).then((rmbg) => {
-                                    if (!rmbg) return;
-                                    setImgSettings((s) => ({
-                                      ...s,
-                                      bgRemoved: true,
-                                      maskMode: 'ai_foreground',
-                                      neuralCutoutUrl: rmbg.cutoutDataUrl,
-                                    }));
-                                    setTurnaround((prev) => ({
-                                      ...prev,
-                                      front: { ...prev.front, cutoutUrl: rmbg.cutoutDataUrl, status: 'ready' },
-                                    }));
-                                  });
+                              if (!rawSrc) return;
+                              let cutUrl = imgSettings.neuralCutoutUrl;
+                              if (!cutUrl) {
+                                const rmbg = await runNeuralRemoveBgRequest(rawSrc);
+                                if (rmbg?.cutoutDataUrl) {
+                                  cutUrl = rmbg.cutoutDataUrl;
+                                  setImgSettings((s) => ({
+                                    ...s,
+                                    bgRemoved: true,
+                                    maskMode: 'ai_foreground',
+                                    neuralCutoutUrl: rmbg.cutoutDataUrl,
+                                  }));
+                                  setTurnaround((prev) => ({
+                                    ...prev,
+                                    front: { ...prev.front, cutoutUrl: rmbg.cutoutDataUrl, status: 'ready' },
+                                  }));
                                 }
-                                if ((recognition?.detectedSubjects?.length ?? 0) < 2) {
-                                  void analyzeUploadedImage(rawSrc);
-                                }
+                              }
+                              if ((recognition?.detectedSubjects?.length ?? 0) < 2) {
+                                await analyzeUploadedImage(cutUrl || rawSrc);
                               }
                             }}
                             className={`px-2 py-0.5 rounded-md text-[11px] font-medium border transition ${
