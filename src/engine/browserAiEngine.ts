@@ -393,7 +393,7 @@ export async function computePersonAssignmentMap(
     depthGrid = null;
   }
 
-  const padX = Math.round(bw * 0.14);
+  const padX = Math.round(bw * 0.06);
   const rects = subjects.map((subj, idx) => {
     const b = subj.bbox;
     if (Array.isArray(b) && b.length === 4 && b[2] > b[0] && b[3] > b[1]) {
