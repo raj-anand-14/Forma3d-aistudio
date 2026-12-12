@@ -671,9 +671,11 @@ export async function computePersonAssignmentMap(
         const fgDepth = meanDepths[fgS];
         const midDepth = (bgDepth + fgDepth) * 0.5;
         const belongsToFg =
-          y > h * 0.72
-            ? dVal >= midDepth + 18
-            : dVal >= bgDepth + 12 || (y < h * 0.72 && tex > 34 && lum > 72 && dVal >= bgDepth - 6);
+          y > h * 0.74
+            ? dVal >= midDepth + 10
+            : y > h * 0.62
+              ? (tex > 26 && lum > 66 && dVal >= bgDepth - 4) || dVal >= midDepth + 14
+              : dVal >= bgDepth + 10 || (tex > 26 && lum > 66 && dVal >= bgDepth - 10);
         labels[idx] = (belongsToFg ? fgS : bgS) + 1;
       } else {
         // Nearest subject center fallback for stray edge pixels
