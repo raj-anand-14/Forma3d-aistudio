@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { X, Undo2, RotateCcw, Check } from 'lucide-react';
+import { X, Undo2, RotateCcw, Check, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   computePersonAssignmentMap,
   buildCutoutsFromPersonMap,
@@ -43,6 +43,12 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [inlineGeminiKey, setInlineGeminiKey] = useState('');
   const [hasGeminiKey, setHasGeminiKey] = useState(() => Boolean(getBrowserGeminiKey()));
+  const [brushSize, setBrushSize] = useState<number>(18);
+  const [zoom, setZoom] = useState<number>(1);
+
+  const isPaintingRef = useRef(false);
+  const lastPtRef = useRef<{ x: number; y: number } | null>(null);
+  const labelsRef = useRef<Uint8Array | null>(null);
 
   useEffect(() => {
     if (!open || isPreparing || !cutoutDataUrl) return;
@@ -50,9 +56,11 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
     setLoading(true);
     setUndoStack([]);
     setActivePerson(1);
+    setZoom(1);
     computePersonAssignmentMap(cutoutDataUrl, detectedSubjects)
       .then((res) => {
         if (cancelled) return;
+        labelsRef.current = new Uint8Array(res.labels);
         setMapState(res);
         setInitialLabels(new Uint8Array(res.labels));
       })
@@ -86,68 +94,60 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
     if (mapState) drawOverlay(mapState);
   }, [mapState, drawOverlay]);
 
-  // Point-click edge-aware region fill: clicking any part reassigns that connected region to activePerson
-  const handlePointClick = useCallback(
+  const getCanvasCoords = useCallback(
     (clientX: number, clientY: number) => {
-      if (!mapState || !canvasRef.current) return;
+      if (!mapState || !canvasRef.current) return null;
       const rect = canvasRef.current.getBoundingClientRect();
-      const cx = Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * mapState.width);
-      const cy = Math.round(((clientY - rect.top) / Math.max(1, rect.height)) * mapState.height);
-      if (cx < 0 || cx >= mapState.width || cy < 0 || cy >= mapState.height) return;
+      const x = Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * mapState.width);
+      const y = Math.round(((clientY - rect.top) / Math.max(1, rect.height)) * mapState.height);
+      return {
+        x: Math.max(0, Math.min(mapState.width - 1, x)),
+        y: Math.max(0, Math.min(mapState.height - 1, y)),
+      };
+    },
+    [mapState],
+  );
 
-      const { width: w, height: h, rgba, labels } = mapState;
-      const seedIdx = cy * w + cx;
-      if (rgba[seedIdx * 4 + 3] < 30) return;
+  // Pure circular brush paint ONLY inside the user's brush radius along the pointer stroke (no auto flood-fill!)
+  const paintStrokeSegment = useCallback(
+    (p0: { x: number; y: number }, p1: { x: number; y: number }) => {
+      if (!mapState || !labelsRef.current) return;
+      const { width: w, height: h, rgba } = mapState;
+      const labels = labelsRef.current;
+      const r = Math.max(3, Math.round((brushSize / 500) * Math.max(w, h)));
+      const r2 = r * r;
 
-      setUndoStack((prev) => [...prev.slice(-24), new Uint8Array(labels)]);
-      const nextLabels = new Uint8Array(labels);
-      const seedLabel = labels[seedIdx];
-      const sr = rgba[seedIdx * 4];
-      const sg = rgba[seedIdx * 4 + 1];
-      const sb = rgba[seedIdx * 4 + 2];
-      const maxR = Math.max(24, Math.round(Math.max(w, h) * 0.08));
-      const maxR2 = maxR * maxR;
+      const dxTotal = p1.x - p0.x;
+      const dyTotal = p1.y - p0.y;
+      const dist = Math.hypot(dxTotal, dyTotal);
+      const steps = Math.max(1, Math.ceil(dist / Math.max(1, r * 0.35)));
 
-      const visited = new Uint8Array(w * h);
-      const q: number[] = [seedIdx];
-      visited[seedIdx] = 1;
-      nextLabels[seedIdx] = activePerson;
-
-      for (let qh = 0; qh < q.length; qh++) {
-        const cur = q[qh];
-        const x = cur % w;
-        const y = (cur - x) / w;
-        const cp = cur * 4;
-        const cr = rgba[cp], cg = rgba[cp + 1], cb = rgba[cp + 2];
-
-        const nbs = [
-          x > 0 ? cur - 1 : -1,
-          x + 1 < w ? cur + 1 : -1,
-          y > 0 ? cur - w : -1,
-          y + 1 < h ? cur + w : -1,
-        ];
-        for (const nb of nbs) {
-          if (nb < 0 || visited[nb]) continue;
-          const np = nb * 4;
-          if (rgba[np + 3] < 30) continue;
-          const nx = nb % w;
-          const ny = (nb - nx) / w;
-          if ((nx - cx) ** 2 + (ny - cy) ** 2 > maxR2) continue;
-
-          // Tight edge-stopping color region fill so clicking a part only flips that anatomical/clothing piece
-          const stepDiff = Math.hypot(rgba[np] - cr, rgba[np + 1] - cg, rgba[np + 2] - cb);
-          const seedDiff = Math.hypot(rgba[np] - sr, rgba[np + 1] - sg, rgba[np + 2] - sb);
-          if (labels[nb] === seedLabel && stepDiff <= 18 && seedDiff <= 28) {
-            visited[nb] = 1;
-            nextLabels[nb] = activePerson;
-            q.push(nb);
+      let changed = false;
+      for (let s = 0; s <= steps; s++) {
+        const t = steps === 0 ? 0 : s / steps;
+        const cx = Math.round(p0.x + dxTotal * t);
+        const cy = Math.round(p0.y + dyTotal * t);
+        for (let dy = -r; dy <= r; dy++) {
+          const y = cy + dy;
+          if (y < 0 || y >= h) continue;
+          for (let dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy > r2) continue;
+            const x = cx + dx;
+            if (x < 0 || x >= w) continue;
+            const idx = y * w + x;
+            if (rgba[idx * 4 + 3] >= 30 && labels[idx] !== activePerson) {
+              labels[idx] = activePerson;
+              changed = true;
+            }
           }
         }
       }
 
-      setMapState({ ...mapState, labels: nextLabels });
+      if (changed) {
+        setMapState((prev) => (prev ? { ...prev, labels: new Uint8Array(labels) } : prev));
+      }
     },
-    [mapState, activePerson],
+    [mapState, activePerson, brushSize],
   );
 
   if (!open) return null;
@@ -156,12 +156,12 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-2xl rounded-2xl border border-cyan-500/30 bg-[#121620] shadow-2xl overflow-hidden">
+      <div className="w-full max-w-3xl rounded-2xl border border-cyan-500/30 bg-[#121620] shadow-2xl overflow-hidden">
         <div className="flex items-start justify-between px-5 pt-4 pb-2">
           <div>
             <h2 className="text-lg font-semibold text-white">People in this photo</h2>
             <p className="text-xs text-slate-400 mt-1">
-              Each colour is one person. Each person is built as their own 3D model and placed as in the photo. If part of someone has the wrong colour, pick that person below and click the part.
+              Pick a person below and paint directly over any misassigned part using the brush. Zoom in for fine hand/edge details.
             </p>
           </div>
           <button
@@ -174,7 +174,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
           </button>
         </div>
 
-        <div className="px-5 py-2 flex flex-wrap items-center gap-2">
+        <div className="px-5 py-2 flex flex-wrap items-center justify-between gap-2">
           {!hasGeminiKey && onReanalyzeWithGemini && (
             <div className="w-full mb-1 flex items-center gap-2 rounded-lg bg-amber-500/10 border border-amber-400/30 px-3 py-1.5 text-[11px] text-amber-200">
               <span className="shrink-0">Gemini key not saved in browser:</span>
@@ -199,43 +199,139 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
               </button>
             </div>
           )}
-          {Array.from({ length: Math.min(3, subjectCount) }).map((_, idx) => {
-            const pNum = idx + 1;
-            const style = PERSON_COLORS[idx];
-            const isSelected = activePerson === pNum;
-            const title = mapState?.subjects[idx]?.name && mapState.subjects[idx].name !== 'Unknown'
-              ? `${style.label} · ${mapState.subjects[idx].name}`
-              : style.label;
-            return (
+
+          <div className="flex flex-wrap items-center gap-2">
+            {Array.from({ length: Math.min(3, subjectCount) }).map((_, idx) => {
+              const pNum = idx + 1;
+              const style = PERSON_COLORS[idx];
+              const isSelected = activePerson === pNum;
+              const title =
+                mapState?.subjects[idx]?.name && mapState.subjects[idx].name !== 'Unknown'
+                  ? `${style.label} · ${mapState.subjects[idx].name}`
+                  : style.label;
+              return (
+                <button
+                  key={pNum}
+                  type="button"
+                  onClick={() => setActivePerson(pNum)}
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border transition ${
+                    isSelected
+                      ? 'bg-[#1e2638] border-cyan-400/70 text-white shadow-sm'
+                      : 'bg-[#161b26] border-white/10 text-slate-300 hover:border-white/25'
+                  }`}
+                >
+                  <span className={`w-2.5 h-2.5 rounded-full ${style.dot}`} />
+                  <span>{title}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-3 text-[11px] text-slate-300">
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-400">Brush</span>
+              <input
+                type="range"
+                min={4}
+                max={48}
+                value={brushSize}
+                onChange={(e) => setBrushSize(Number(e.target.value))}
+                className="w-20 accent-cyan-400 cursor-pointer"
+              />
+              <span className="w-6 text-right tabular-nums text-slate-400">{brushSize}</span>
+            </label>
+
+            <div className="flex items-center gap-1 rounded-lg bg-[#161b26] border border-white/10 p-0.5">
               <button
-                key={pNum}
                 type="button"
-                onClick={() => setActivePerson(pNum)}
-                className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border transition ${
-                  isSelected
-                    ? 'bg-[#1e2638] border-cyan-400/70 text-white shadow-sm'
-                    : 'bg-[#161b26] border-white/10 text-slate-300 hover:border-white/25'
-                }`}
+                onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+                className="p-1 rounded hover:bg-white/10 text-slate-300 hover:text-white transition"
+                title="Zoom Out"
               >
-                <span className={`w-2.5 h-2.5 rounded-full ${style.dot}`} />
-                <span>{title}</span>
+                <ZoomOut className="w-3.5 h-3.5" />
               </button>
-            );
-          })}
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="px-1.5 text-[11px] font-mono tabular-nums text-slate-200 hover:text-white"
+                title="Reset Zoom"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
+                className="p-1 rounded hover:bg-white/10 text-slate-300 hover:text-white transition"
+                title="Zoom In"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="px-5 py-2">
-          <div className="relative flex items-center justify-center rounded-xl bg-[#0d1017] border border-white/10 overflow-hidden min-h-[300px] max-h-[420px]">
+          <div
+            className="relative flex items-center justify-center rounded-xl bg-[#0d1017] border border-white/10 overflow-auto min-h-[320px] max-h-[440px]"
+            style={{
+              backgroundImage:
+                'linear-gradient(45deg, #161b26 25%, transparent 25%), linear-gradient(-45deg, #161b26 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #161b26 75%), linear-gradient(-45deg, transparent 75%, #161b26 75%)',
+              backgroundSize: '18px 18px',
+              backgroundPosition: '0 0, 0 9px, 9px -9px, -9px 0',
+            }}
+            onWheel={(e) => {
+              if (e.ctrlKey || Math.abs(e.deltaY) > 0) {
+                e.preventDefault();
+                setZoom((z) => {
+                  const next = e.deltaY < 0 ? z + 0.25 : z - 0.25;
+                  return Math.max(1, Math.min(4, Number(next.toFixed(2))));
+                });
+              }
+            }}
+          >
             {isPreparing || loading ? (
               <span className="text-xs text-slate-400">
                 {isPreparing ? 'Removing background & detecting people...' : 'Mapping people & depth layers...'}
               </span>
             ) : (
-              <canvas
-                ref={canvasRef}
-                onClick={(e) => handlePointClick(e.clientX, e.clientY)}
-                className="max-w-full max-h-[400px] w-auto h-auto cursor-crosshair"
-              />
+              <div
+                className="flex items-center justify-center p-2"
+                style={{
+                  transform: `scale(${zoom})`,
+                  transformOrigin: 'center center',
+                  transition: 'transform 80ms ease-out',
+                }}
+              >
+                <canvas
+                  ref={canvasRef}
+                  onPointerDown={(e) => {
+                    const pt = getCanvasCoords(e.clientX, e.clientY);
+                    if (!pt || !mapState || !labelsRef.current) return;
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    setUndoStack((prev) => [...prev.slice(-24), new Uint8Array(labelsRef.current!)]);
+                    isPaintingRef.current = true;
+                    lastPtRef.current = pt;
+                    paintStrokeSegment(pt, pt);
+                  }}
+                  onPointerMove={(e) => {
+                    if (!isPaintingRef.current || !lastPtRef.current) return;
+                    const pt = getCanvasCoords(e.clientX, e.clientY);
+                    if (!pt) return;
+                    paintStrokeSegment(lastPtRef.current, pt);
+                    lastPtRef.current = pt;
+                  }}
+                  onPointerUp={(e) => {
+                    isPaintingRef.current = false;
+                    lastPtRef.current = null;
+                    try {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="max-w-full max-h-[400px] w-auto h-auto cursor-crosshair touch-none"
+                />
+              </div>
             )}
           </div>
         </div>
@@ -247,26 +343,28 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
             onClick={() => {
               if (!mapState || undoStack.length === 0) return;
               const prev = undoStack[undoStack.length - 1];
+              labelsRef.current = new Uint8Array(prev);
               setUndoStack((s) => s.slice(0, -1));
               setMapState({ ...mapState, labels: prev });
             }}
             className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-medium bg-[#1d2331] text-slate-200 hover:bg-[#272f42] disabled:opacity-40 transition"
           >
             <Undo2 className="w-3.5 h-3.5" />
-            Undo last click
+            Undo last stroke
           </button>
           <button
             type="button"
             disabled={!initialLabels || !mapState}
             onClick={() => {
               if (!mapState || !initialLabels) return;
+              labelsRef.current = new Uint8Array(initialLabels);
               setUndoStack([]);
               setMapState({ ...mapState, labels: new Uint8Array(initialLabels) });
             }}
             className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-medium bg-[#1d2331] text-slate-200 hover:bg-[#272f42] disabled:opacity-40 transition"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            Clear clicks
+            Reset
           </button>
           <button
             type="button"

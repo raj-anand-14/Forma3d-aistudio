@@ -625,7 +625,7 @@ export function buildCutoutsFromPersonMap(
       outCv.width = outSize;
       outCv.height = outSize;
       const octx = outCv.getContext('2d')!;
-      const pad = Math.round(outSize * 0.08);
+      const pad = Math.round(outSize * 0.14);
       const avail = outSize - pad * 2;
       const scale = Math.min(avail / cw, avail / ch);
       const dwOut = Math.round(cw * scale);
@@ -1743,10 +1743,10 @@ async function runSingleMvAdapterCall(
             true,
             Number.isFinite(seed) ? seed : 42,
             false,
-            3.0,
+            3.5,
             28,
             1.0,
-            'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, distorted face, smoke, fog, mist, red glow, red stripes, neon, fused bodies',
+            'watermark, ugly, deformed, noisy, blurry, low contrast, split body, extra limbs, extra arms, cape, wings, cloak, blob, distorted face, smoke, fog, mist, red glow, red stripes, neon, fused bodies',
           ],
         }),
       });
