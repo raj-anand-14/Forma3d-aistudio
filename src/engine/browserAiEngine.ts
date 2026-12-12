@@ -262,25 +262,73 @@ export async function runBrowserWorker3D(params: {
     ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
   };
 
+  const payload = JSON.stringify({
+    frontDataUrl: params.frontDataUrl,
+    backDataUrl: params.backDataUrl ?? null,
+    leftDataUrl: params.leftDataUrl ?? null,
+    rightDataUrl: params.rightDataUrl ?? null,
+    seed: Number.isFinite(params.seed) ? params.seed : 42,
+    qualityTier: params.qualityTier,
+  });
+
   params.onProgress?.(25, 'Stage 2/4 · Sending clean cutout to your Colab/Kaggle Hunyuan3D-2 GPU...');
-  const res = await fetch(`${base}/generate-3d`, {
+
+  // Use async job+polling so Cloudflare Quick Tunnel's 100s HTTP timeout never drops long T4/L4 generations!
+  const asyncRes = await fetch(`${base}/generate-3d-async`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({
-      frontDataUrl: params.frontDataUrl,
-      backDataUrl: params.backDataUrl ?? null,
-      leftDataUrl: params.leftDataUrl ?? null,
-      rightDataUrl: params.rightDataUrl ?? null,
-      seed: Number.isFinite(params.seed) ? params.seed : 42,
-      qualityTier: params.qualityTier,
-    }),
+    body: payload,
   });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Colab/Kaggle GPU Worker error (${res.status}): ${errText.slice(0, 180)}`);
+
+  let blob: Blob;
+  if (asyncRes.ok) {
+    const { jobId } = (await asyncRes.json()) as { jobId?: string };
+    if (!jobId) throw new Error('Colab/Kaggle GPU Worker returned no jobId.');
+    const pollStart = Date.now();
+    while (true) {
+      if (Date.now() - pollStart > 600_000) {
+        throw new Error('Colab/Kaggle GPU Worker timed out after 10 minutes.');
+      }
+      await new Promise((r) => setTimeout(r, 2500));
+      const stRes = await fetch(`${base}/job/${jobId}`, { headers });
+      if (!stRes.ok) {
+        const errText = await stRes.text().catch(() => '');
+        throw new Error(`Colab/Kaggle GPU Worker poll error (${stRes.status}): ${errText.slice(0, 160)}`);
+      }
+      const st = (await stRes.json()) as { status?: string; stage?: string; error?: string };
+      if (st.stage) {
+        const pct = st.stage.includes('[3/3]') ? 88 : st.stage.includes('[2/3]') ? 68 : 40;
+        params.onProgress?.(pct, `Colab GPU · ${st.stage}`);
+      }
+      if (st.status === 'error') {
+        throw new Error(`Colab/Kaggle GPU Worker error: ${st.error || 'Generation failed'}`);
+      }
+      if (st.status === 'done') break;
+    }
+    params.onProgress?.(94, 'Stage 4/4 · Downloading Hunyuan3D-2 PBR .GLB from your GPU...');
+    const dlRes = await fetch(`${base}/job/${jobId}/result`, { headers });
+    if (!dlRes.ok) {
+      throw new Error(`Colab/Kaggle GPU Worker download failed (${dlRes.status})`);
+    }
+    blob = await dlRes.blob();
+  } else if (asyncRes.status === 404) {
+    // Fallback for older notebook sessions running only /generate-3d
+    const res = await fetch(`${base}/generate-3d`, {
+      method: 'POST',
+      headers,
+      body: payload,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Colab/Kaggle GPU Worker error (${res.status}): ${errText.slice(0, 180)}`);
+    }
+    params.onProgress?.(94, 'Stage 4/4 · Finalizing Hunyuan3D-2 PBR .GLB from your GPU...');
+    blob = await res.blob();
+  } else {
+    const errText = await asyncRes.text().catch(() => '');
+    throw new Error(`Colab/Kaggle GPU Worker error (${asyncRes.status}): ${errText.slice(0, 180)}`);
   }
-  params.onProgress?.(94, 'Stage 4/4 · Finalizing Hunyuan3D-2 PBR .GLB from your GPU...');
-  const blob = await res.blob();
+
   if (!blob || blob.size < 100) {
     throw new Error('Colab/Kaggle GPU Worker returned an empty .GLB file.');
   }
