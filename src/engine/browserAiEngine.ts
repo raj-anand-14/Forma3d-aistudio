@@ -586,7 +586,14 @@ export async function computePersonAssignmentMap(
   let depthGrid: Uint8Array | null = null;
   let dw = 0, dh = 0;
   try {
-    const dOut = await runBrowserDepthMap(cutoutDataUrl);
+    const whiteCv = document.createElement('canvas');
+    whiteCv.width = w;
+    whiteCv.height = h;
+    const wctx = whiteCv.getContext('2d')!;
+    wctx.fillStyle = '#ffffff';
+    wctx.fillRect(0, 0, w, h);
+    wctx.drawImage(cv, 0, 0);
+    const dOut = await runBrowserDepthMap(whiteCv.toDataURL('image/png'));
     depthGrid = dOut.depthGrid;
     dw = dOut.width;
     dh = dOut.height;
@@ -594,14 +601,15 @@ export async function computePersonAssignmentMap(
     depthGrid = null;
   }
 
+  const padX = Math.round(bw * 0.08);
   const rects = subjects.map((subj, idx) => {
     const b = subj.bbox;
     if (Array.isArray(b) && b.length === 4 && b[2] > b[0] && b[3] > b[1]) {
       const scale = Math.max(b[0], b[1], b[2], b[3]) > 1.5 ? 1000 : 1;
       const y0 = Math.max(0, Math.floor((b[0] / scale) * h));
-      const x0 = Math.max(0, Math.floor((b[1] / scale) * w));
+      const x0 = Math.max(0, Math.floor((b[1] / scale) * w) - (idx > 0 ? padX : 0));
       const y1 = Math.min(h - 1, Math.ceil((b[2] / scale) * h));
-      const x1 = Math.min(w - 1, Math.ceil((b[3] / scale) * w));
+      const x1 = Math.min(w - 1, Math.ceil((b[3] / scale) * w) + (idx < subjects.length - 1 ? padX : 0));
       if (x1 - x0 >= 24 && y1 - y0 >= 24) return { x0, y0, x1, y1 };
     }
     const n = subjects.length;
