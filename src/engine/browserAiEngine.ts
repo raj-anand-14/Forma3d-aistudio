@@ -313,11 +313,18 @@ export async function runBrowserWorker3D(params: {
     blob = await dlRes.blob();
   } else if (asyncRes.status === 404) {
     // Fallback for older notebook sessions running only /generate-3d
-    const res = await fetch(`${base}/generate-3d`, {
-      method: 'POST',
-      headers,
-      body: payload,
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${base}/generate-3d`, {
+        method: 'POST',
+        headers,
+        body: payload,
+      });
+    } catch {
+      throw new Error(
+        'Colab timed out at Cloudflare 100s limit because your Colab tab is running an older notebook. Re-open forma3d_gpu_worker.ipynb from GitHub (or Runtime -> Restart session & Run all) for async polling.',
+      );
+    }
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw new Error(`Colab/Kaggle GPU Worker error (${res.status}): ${errText.slice(0, 180)}`);
