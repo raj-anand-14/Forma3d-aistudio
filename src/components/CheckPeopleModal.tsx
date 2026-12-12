@@ -3,6 +3,7 @@ import { X, Undo2, RotateCcw, Check } from 'lucide-react';
 import {
   computePersonAssignmentMap,
   buildCutoutsFromPersonMap,
+  renderPersonSegmentationPreview,
   getBrowserGeminiKey,
   setBrowserGeminiKey,
   type PersonAssignmentMap,
@@ -20,9 +21,9 @@ interface CheckPeopleModalProps {
 }
 
 const PERSON_COLORS: Array<{ dot: string; rgb: [number, number, number]; label: string }> = [
-  { dot: 'bg-red-500', rgb: [239, 68, 68], label: 'Person 1' },
-  { dot: 'bg-blue-500', rgb: [59, 130, 246], label: 'Person 2' },
-  { dot: 'bg-emerald-500', rgb: [16, 185, 129], label: 'Person 3' },
+  { dot: 'bg-cyan-500', rgb: [0, 180, 216], label: 'Person 1' },
+  { dot: 'bg-orange-500', rgb: [232, 93, 36], label: 'Person 2' },
+  { dot: 'bg-violet-500', rgb: [139, 92, 246], label: 'Person 3' },
 ];
 
 export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
@@ -72,29 +73,13 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
     }
     const ctx = cv.getContext('2d');
     if (!ctx) return;
-    const out = ctx.createImageData(m.width, m.height);
-    const dst = out.data;
-    const { rgba, labels } = m;
-    const total = m.width * m.height;
-    for (let i = 0; i < total; i++) {
-      const p = i * 4;
-      const a = rgba[p + 3];
-      if (a < 30) {
-        dst[p] = 17;
-        dst[p + 1] = 20;
-        dst[p + 2] = 27;
-        dst[p + 3] = 255;
-        continue;
-      }
-      const lbl = labels[i];
-      const tint = PERSON_COLORS[(lbl - 1) % PERSON_COLORS.length]?.rgb ?? [148, 163, 184];
-      const blend = 0.44;
-      dst[p] = Math.round(rgba[p] * (1 - blend) + tint[0] * blend);
-      dst[p + 1] = Math.round(rgba[p + 1] * (1 - blend) + tint[1] * blend);
-      dst[p + 2] = Math.round(rgba[p + 2] * (1 - blend) + tint[2] * blend);
-      dst[p + 3] = 255;
-    }
-    ctx.putImageData(out, 0, 0);
+    const overlayUrl = renderPersonSegmentationPreview(m);
+    const img = new Image();
+    img.onload = () => {
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      ctx.drawImage(img, 0, 0, cv.width, cv.height);
+    };
+    img.src = overlayUrl;
   }, []);
 
   useEffect(() => {

@@ -307,216 +307,8 @@ export async function isolateBrowserSubjects(
       // Fall back to local depth+texture isolation if worker is unavailable or on T4
     }
   }
-  const img = await loadImageElement(cutoutDataUrl);
-  const w = img.width;
-  const h = img.height;
-  const cv = document.createElement('canvas');
-  cv.width = w;
-  cv.height = h;
-  const ctx = cv.getContext('2d', { willReadFrequently: true })!;
-  ctx.drawImage(img, 0, 0);
-  const px = ctx.getImageData(0, 0, w, h).data;
-
-  // Find overall foreground bounds
-  let minX = w, minY = h, maxX = -1, maxY = -1;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (px[(y * w + x) * 4 + 3] >= 60) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-  if (maxX <= minX || maxY <= minY) return [];
-
-  const bw = maxX - minX + 1;
-  const bh = maxY - minY + 1;
-
-  // Compute Depth-Anything-V2 depth map for resolving overlapping bounding boxes
-  let depthGrid: Uint8Array | null = null;
-  let dw = 0, dh = 0;
-  try {
-    const dOut = await runBrowserDepthMap(cutoutDataUrl);
-    depthGrid = dOut.depthGrid;
-    dw = dOut.width;
-    dh = dOut.height;
-  } catch {
-    depthGrid = null;
-  }
-
-  const sorted = [...subjects]
-    .slice(0, 3)
-    .sort((a, b) => (a.xOffset ?? 0) - (b.xOffset ?? 0));
-  const n = sorted.length;
-
-  // Convert each detected subject's [ymin, xmin, ymax, xmax] bbox (0..1000 or 0..1) into pixel rects
-  const rects = sorted.map((subj, idx) => {
-    const b = subj.bbox;
-    if (Array.isArray(b) && b.length === 4 && b[2] > b[0] && b[3] > b[1]) {
-      const scale = Math.max(b[0], b[1], b[2], b[3]) > 1.5 ? 1000 : 1;
-      const y0 = Math.max(0, Math.floor((b[0] / scale) * h));
-      const x0 = Math.max(0, Math.floor((b[1] / scale) * w));
-      const y1 = Math.min(h - 1, Math.ceil((b[2] / scale) * h));
-      const x1 = Math.min(w - 1, Math.ceil((b[3] / scale) * w));
-      if (x1 - x0 >= 24 && y1 - y0 >= 24) {
-        return { x0, y0, x1, y1 };
-      }
-    }
-    const x0 = Math.max(0, Math.round(minX + (idx / n) * bw - (idx > 0 ? bw * 0.06 : bw * 0.02)));
-    const x1 = Math.min(w - 1, Math.round(minX + ((idx + 1) / n) * bw + (idx < n - 1 ? bw * 0.06 : bw * 0.02)));
-    return { x0, y0: minY, x1, y1: maxY };
-  });
-
-  // Estimate each subject's mean depth from its non-overlapping core pixels
-  const meanDepths = rects.map((r, idx) => {
-    if (!depthGrid || dw <= 0 || dh <= 0) return 128;
-    let sum = 0, cnt = 0;
-    for (let y = r.y0; y <= r.y1; y += 2) {
-      const dy = Math.min(dh - 1, Math.floor((y / h) * dh));
-      for (let x = r.x0; x <= r.x1; x += 2) {
-        if (px[(y * w + x) * 4 + 3] < 120) continue;
-        const inOther = rects.some((o, oi) => oi !== idx && x >= o.x0 && x <= o.x1 && y >= o.y0 && y <= o.y1);
-        if (inOther) continue;
-        const dx = Math.min(dw - 1, Math.floor((x / w) * dw));
-        sum += depthGrid[dy * dw + dx];
-        cnt++;
-      }
-    }
-    return cnt > 20 ? sum / cnt : 128;
-  });
-
-  return sorted.map((subj, idx) => {
-    const r = rects[idx];
-    const sw = Math.max(32, r.x1 - r.x0 + 1);
-    const sh = Math.max(32, r.y1 - r.y0 + 1);
-
-    const charCanvas = document.createElement('canvas');
-    charCanvas.width = sw;
-    charCanvas.height = sh;
-    const cctx = charCanvas.getContext('2d', { willReadFrequently: true })!;
-    cctx.drawImage(cv, r.x0, r.y0, sw, sh, 0, 0, sw, sh);
-
-    if (depthGrid && dw > 0 && dh > 0 && n >= 2) {
-      const cImg = cctx.getImageData(0, 0, sw, sh);
-      const cd = cImg.data;
-      const myDepth = meanDepths[idx];
-
-      for (let yy = 0; yy < sh; yy++) {
-        const sy = r.y0 + yy;
-        const dy = Math.min(dh - 1, Math.floor((sy / h) * dh));
-        for (let xx = 0; xx < sw; xx++) {
-          const p = (yy * sw + xx) * 4;
-          if (cd[p + 3] < 40) continue;
-          const sx = r.x0 + xx;
-          const otherIdx = rects.findIndex((o, oi) => oi !== idx && sx >= o.x0 && sx <= o.x1 && sy >= o.y0 && sy <= o.y1);
-          if (otherIdx < 0) continue;
-
-          const dx = Math.min(dw - 1, Math.floor((sx / w) * dw));
-          const dVal = depthGrid[dy * dw + dx];
-          const otherDepth = meanDepths[otherIdx];
-          const midDepth = (myDepth + otherDepth) * 0.5;
-          const iAmCloser =
-            subj.depthLayer === 'foreground' ||
-            (sorted[otherIdx].depthLayer !== 'foreground' && myDepth > otherDepth);
-
-          if (iAmCloser) {
-            // Protect foreground limbs/elbows: only drop pixels clearly at the background subject's depth
-            if (dVal < otherDepth + 8) cd[p + 3] = 0;
-          } else {
-            // Protect background subject's head/face (top 28%) and lower legs (bottom 25%) inside their own bbox
-            const relY = yy / Math.max(1, sh);
-            const inTorsoOverlap = relY >= 0.25 && relY <= 0.72;
-            if (inTorsoOverlap && dVal >= midDepth + 4) cd[p + 3] = 0;
-          }
-        }
-      }
-
-      // Remove small disconnected islands (< 15% of largest component)
-      const visited = new Uint8Array(sw * sh);
-      let bestLen = 0;
-      const comps: number[][] = [];
-      for (let i = 0; i < sw * sh; i++) {
-        if (visited[i] || cd[i * 4 + 3] < 80) continue;
-        const comp: number[] = [];
-        const q: number[] = [i];
-        visited[i] = 1;
-        for (let qh = 0; qh < q.length; qh++) {
-          const cur = q[qh];
-          comp.push(cur);
-          const cx = cur % sw, cy = (cur - cx) / sw;
-          const nbs = [
-            cx > 0 ? cur - 1 : -1,
-            cx + 1 < sw ? cur + 1 : -1,
-            cy > 0 ? cur - sw : -1,
-            cy + 1 < sh ? cur + sw : -1,
-          ];
-          for (const nb of nbs) {
-            if (nb >= 0 && !visited[nb] && cd[nb * 4 + 3] >= 80) {
-              visited[nb] = 1;
-              q.push(nb);
-            }
-          }
-        }
-        comps.push(comp);
-        if (comp.length > bestLen) bestLen = comp.length;
-      }
-      const keep = new Uint8Array(sw * sh);
-      for (const c of comps) {
-        if (c.length >= bestLen * 0.15) {
-          for (const pixelIdx of c) keep[pixelIdx] = 1;
-        }
-      }
-      for (let i = 0; i < sw * sh; i++) {
-        if (!keep[i]) {
-          cd[i * 4] = 0; cd[i * 4 + 1] = 0; cd[i * 4 + 2] = 0; cd[i * 4 + 3] = 0;
-        }
-      }
-      cctx.putImageData(cImg, 0, 0);
-    }
-
-    // Tightly trim and center inside 768x768 output canvas
-    const cImg2 = cctx.getImageData(0, 0, sw, sh).data;
-    let tMinX = sw, tMinY = sh, tMaxX = -1, tMaxY = -1;
-    for (let yy = 0; yy < sh; yy++) {
-      for (let xx = 0; xx < sw; xx++) {
-        if (cImg2[(yy * sw + xx) * 4 + 3] >= 60) {
-          if (xx < tMinX) tMinX = xx;
-          if (xx > tMaxX) tMaxX = xx;
-          if (yy < tMinY) tMinY = yy;
-          if (yy > tMaxY) tMaxY = yy;
-        }
-      }
-    }
-    const cw = tMaxX >= tMinX ? tMaxX - tMinX + 1 : sw;
-    const ch = tMaxY >= tMinY ? tMaxY - tMinY + 1 : sh;
-    const sx0 = tMaxX >= tMinX ? tMinX : 0;
-    const sy0 = tMaxY >= tMinY ? tMinY : 0;
-
-    const outSize = 768;
-    const outCv = document.createElement('canvas');
-    outCv.width = outSize;
-    outCv.height = outSize;
-    const octx = outCv.getContext('2d')!;
-    const pad = Math.round(outSize * 0.08);
-    const avail = outSize - pad * 2;
-    const scale = Math.min(avail / cw, avail / ch);
-    const dwOut = Math.round(cw * scale);
-    const dhOut = Math.round(ch * scale);
-    octx.drawImage(
-      charCanvas,
-      sx0,
-      sy0,
-      cw,
-      ch,
-      Math.round((outSize - dwOut) / 2),
-      Math.round((outSize - dhOut) / 2),
-      dwOut,
-      dhOut,
-    );
-    return { subj, cutoutUrl: outCv.toDataURL('image/png') };
-  });
+  const map = await computePersonAssignmentMap(cutoutDataUrl, subjects);
+  return buildCutoutsFromPersonMap(map);
 }
 
 export interface PersonAssignmentMap {
@@ -563,23 +355,23 @@ export async function computePersonAssignmentMap(
       : [
           {
             id: 'person_1',
-            name: 'Person 1',
-            role: 'foreground subject',
-            depthLayer: 'foreground',
-            bbox: [0, Math.round((minX / w) * 1000), 1000, Math.round(((minX + bw * 0.55) / w) * 1000)],
+            name: 'person (left)',
+            role: 'background subject on left',
+            depthLayer: 'background',
+            bbox: [0, Math.round((minX / w) * 1000), 1000, Math.round(((minX + bw * 0.58) / w) * 1000)],
             xOffset: -0.25,
-            zOffset: 0.1,
-            relativeScale: 1,
+            zOffset: -0.15,
+            relativeScale: 0.95,
           },
           {
             id: 'person_2',
-            name: 'Person 2',
-            role: 'midground subject',
-            depthLayer: 'midground',
-            bbox: [0, Math.round(((minX + bw * 0.45) / w) * 1000), 1000, Math.round((maxX / w) * 1000)],
-            xOffset: 0.25,
-            zOffset: -0.1,
-            relativeScale: 1,
+            name: 'person (right)',
+            role: 'foreground subject on right',
+            depthLayer: 'foreground',
+            bbox: [0, Math.round(((minX + bw * 0.28) / w) * 1000), 1000, Math.round((maxX / w) * 1000)],
+            xOffset: 0.22,
+            zOffset: 0.2,
+            relativeScale: 1.0,
           },
         ];
 
@@ -601,7 +393,7 @@ export async function computePersonAssignmentMap(
     depthGrid = null;
   }
 
-  const padX = Math.round(bw * 0.08);
+  const padX = Math.round(bw * 0.14);
   const rects = subjects.map((subj, idx) => {
     const b = subj.bbox;
     if (Array.isArray(b) && b.length === 4 && b[2] > b[0] && b[3] > b[1]) {
@@ -680,18 +472,23 @@ export async function computePersonAssignmentMap(
         const midDepth = (bgDepth + fgDepth) * 0.5;
         const relY = (y - minY) / Math.max(1, maxY - minY);
         const relX = (x - minX) / Math.max(1, bw);
+        const inBgHeadZone =
+          relY < 0.28 && (fgS > bgS ? relX < 0.44 : relX > 0.56);
         const inFgShoulderCollar =
-          relY >= 0.22 && relY <= 0.42 && (fgS > bgS ? relX >= 0.44 : relX <= 0.56);
-        const belongsToFg =
-          relY > 0.75
-            ? dVal >= midDepth + 10 || (fgS > bgS ? x >= minX + bw * 0.46 : x <= minX + bw * 0.54)
-            : relY > 0.60
-              ? (tex > 18 && lum > 44 && dVal >= bgDepth - 6) ||
-                dVal >= midDepth + 6 ||
-                (fgS > bgS ? x >= minX + bw * 0.48 : x <= minX + bw * 0.52)
-              : dVal >= bgDepth + 8 ||
-                (tex > 22 && lum > 46 && dVal >= bgDepth - 10) ||
-                (inFgShoulderCollar && dVal >= bgDepth - 4);
+          relY >= 0.22 && relY <= 0.44 && (fgS > bgS ? relX >= 0.42 : relX <= 0.58);
+        const isHighContrastFgSleeve = tex > 24 && lum > 42 && dVal >= bgDepth - 12;
+
+        const belongsToFg = inBgHeadZone
+          ? dVal >= fgDepth - 6
+          : relY > 0.72
+            ? dVal >= midDepth + 8 || (fgS > bgS ? relX >= 0.44 : relX <= 0.56)
+            : relY > 0.56
+              ? isHighContrastFgSleeve ||
+                dVal >= midDepth + 4 ||
+                (fgS > bgS ? relX >= 0.47 : relX <= 0.53)
+              : dVal >= bgDepth + 6 ||
+                isHighContrastFgSleeve ||
+                (inFgShoulderCollar && dVal >= bgDepth - 6);
         labels[idx] = (belongsToFg ? fgS : bgS) + 1;
       } else {
         // Nearest subject center fallback for stray edge pixels
@@ -854,6 +651,130 @@ export function buildCutoutsFromPersonMap(
       return { subj, cutoutUrl: outCv.toDataURL('image/png') };
     })
     .filter((x): x is { subj: DetectedSceneSubject; cutoutUrl: string } => Boolean(x));
+}
+
+/**
+ * Renders a clean white-background instance segmentation preview with
+ * semi-transparent cyan/orange masks, crisp 3px outlines, and pill labels.
+ */
+export function renderPersonSegmentationPreview(map: PersonAssignmentMap): string {
+  const { width: w, height: h, rgba, labels, subjects } = map;
+  const palette: Array<{
+    fill: [number, number, number];
+    stroke: string;
+    pillBg: string;
+    pillBorder: string;
+  }> = [
+    { fill: [0, 180, 216], stroke: '#00b4d8', pillBg: '#90e0ef', pillBorder: '#0096c7' }, // Cyan
+    { fill: [232, 93, 36], stroke: '#e85d24', pillBg: '#ffb49a', pillBorder: '#e85d24' }, // Orange-Red
+    { fill: [139, 92, 246], stroke: '#8b5cf6', pillBg: '#ddd6fe', pillBorder: '#7c3aed' }, // Violet
+  ];
+
+  const cv = document.createElement('canvas');
+  cv.width = w;
+  cv.height = h;
+  const ctx = cv.getContext('2d')!;
+  const out = ctx.createImageData(w, h);
+  const dst = out.data;
+
+  // Track top-most point per label for pill tag placement
+  const anchors = subjects.map(() => ({ minX: w, maxX: 0, minY: h }));
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const p = i * 4;
+      const lbl = labels[i];
+      const a = rgba[p + 3];
+
+      if (lbl === 0 || a < 40) {
+        dst[p] = 255;
+        dst[p + 1] = 255;
+        dst[p + 2] = 255;
+        dst[p + 3] = 255;
+        continue;
+      }
+
+      const sIdx = Math.min(palette.length - 1, lbl - 1);
+      const [cr, cg, cb] = palette[sIdx].fill;
+      const anc = anchors[sIdx];
+      if (anc) {
+        if (x < anc.minX) anc.minX = x;
+        if (x > anc.maxX) anc.maxX = x;
+        if (y < anc.minY) anc.minY = y;
+      }
+
+      // Check 3px neighborhood for boundary outline
+      let isEdge = false;
+      for (let dy = -2; dy <= 2 && !isEdge; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) { isEdge = true; break; }
+        for (let dx = -2; dx <= 2; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w || labels[ny * w + nx] !== lbl) {
+            isEdge = true;
+            break;
+          }
+        }
+      }
+
+      if (isEdge) {
+        dst[p] = cr;
+        dst[p + 1] = cg;
+        dst[p + 2] = cb;
+        dst[p + 3] = 255;
+      } else {
+        // Blend original image with 36% semi-transparent mask tint
+        const alpha = a / 255;
+        const sr = rgba[p] * alpha + 255 * (1 - alpha);
+        const sg = rgba[p + 1] * alpha + 255 * (1 - alpha);
+        const sb = rgba[p + 2] * alpha + 255 * (1 - alpha);
+        dst[p] = Math.round(sr * 0.64 + cr * 0.36);
+        dst[p + 1] = Math.round(sg * 0.64 + cg * 0.36);
+        dst[p + 2] = Math.round(sb * 0.64 + cb * 0.36);
+        dst[p + 3] = 255;
+      }
+    }
+  }
+
+  ctx.putImageData(out, 0, 0);
+
+  // Draw rounded pill label tags near each person's head
+  const fontSize = Math.max(12, Math.round(Math.min(w, h) * 0.024));
+  ctx.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
+  ctx.textBaseline = 'middle';
+
+  subjects.forEach((subj, idx) => {
+    const anc = anchors[idx];
+    if (!anc || anc.minY >= h) return;
+    const pal = palette[Math.min(palette.length - 1, idx)];
+    const text = subj.name || `person ${idx + 1}`;
+    const tw = ctx.measureText(text).width;
+    const padX = Math.round(fontSize * 0.75);
+    const pillW = tw + padX * 2;
+    const pillH = Math.round(fontSize * 1.9);
+
+    // Place left subject's tag to the left of their head, right subject's tag to the right
+    const preferLeft = idx === 0;
+    const rawX = preferLeft
+      ? Math.max(12, anc.minX + (anc.maxX - anc.minX) * 0.12)
+      : Math.min(w - pillW - 12, anc.maxX - pillW - (anc.maxX - anc.minX) * 0.05);
+    const pillX = Math.max(10, Math.min(w - pillW - 10, Math.round(rawX)));
+    const pillY = Math.max(10, Math.round(anc.minY + fontSize * 1.2));
+
+    ctx.beginPath();
+    ctx.roundRect(pillX, pillY, pillW, pillH, 6);
+    ctx.fillStyle = pal.pillBg;
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = pal.pillBorder;
+    ctx.stroke();
+
+    ctx.fillStyle = '#111827';
+    ctx.fillText(text, pillX + padX, pillY + pillH / 2 + 0.5);
+  });
+
+  return cv.toDataURL('image/png');
 }
 
 export function getBrowserHfToken(): string {
@@ -1138,11 +1059,13 @@ export async function runBrowserRmbg(
     const a = maskData[i];
     let cleanA: number;
     if (isBg[i]) {
-      cleanA = a < 96 ? 0 : Math.round(((a - 96) / 104) * 255);
-    } else if (a < 24) {
+      cleanA = a < 110 ? 0 : Math.round(((a - 110) / 145) * 255);
+    } else if (a < 64) {
       cleanA = 0;
+    } else if (a > 205) {
+      cleanA = 255;
     } else {
-      cleanA = a > 165 ? 255 : Math.max(225, a);
+      cleanA = Math.round(((a - 64) / 141) * 255);
     }
     rgba[i * 4] = srcData[i * 3];
     rgba[i * 4 + 1] = srcData[i * 3 + 1];
@@ -1258,6 +1181,22 @@ export async function runBrowserRmbg(
         defringed[idx * 4] = Math.round(rgba[idx * 4] * (1 - blend) + ir * blend);
         defringed[idx * 4 + 1] = Math.round(rgba[idx * 4 + 1] * (1 - blend) + ig * blend);
         defringed[idx * 4 + 2] = Math.round(rgba[idx * 4 + 2] * (1 - blend) + ib * blend);
+      }
+    }
+  }
+
+  // Strip red/orange poster edge spill on outer 3px silhouette rim
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      const p = idx * 4;
+      if (defringed[p + 3] < 20 || isDeepInterior[idx]) continue;
+      const r = defringed[p], g = defringed[p + 1], b = defringed[p + 2];
+      if (r > g + 18 && r > b + 24) {
+        const neutral = Math.round(g * 0.55 + b * 0.45);
+        defringed[p] = neutral;
+        defringed[p + 1] = Math.round(g * 0.9 + neutral * 0.1);
+        defringed[p + 2] = Math.round(b * 0.9 + neutral * 0.1);
       }
     }
   }

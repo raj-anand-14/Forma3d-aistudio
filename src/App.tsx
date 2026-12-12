@@ -688,7 +688,20 @@ export default function App() {
       if (rec.category === 'group' || subjects.length >= 2) {
         setGenMode('group');
         setSplitSubjectsWithAi(true);
-        const isolated = await isolateBrowserSubjects(payloadUrl, subjects);
+        let cutoutSource = (imgSettings.bgRemoved && cutoutPreview) || imgSettings.neuralCutoutUrl;
+        if (!cutoutSource) {
+          const rmbg = await runNeuralRemoveBgRequest(payloadUrl);
+          if (rmbg?.cutoutDataUrl) {
+            cutoutSource = rmbg.cutoutDataUrl;
+            setImgSettings((s) => ({
+              ...s,
+              bgRemoved: true,
+              maskMode: 'ai_foreground',
+              neuralCutoutUrl: rmbg.cutoutDataUrl,
+            }));
+          }
+        }
+        const isolated = await isolateBrowserSubjects(cutoutSource || payloadUrl, subjects);
         if (isolated.length >= 2) {
           setVerifiedPersonCutouts(isolated);
         }
@@ -761,6 +774,11 @@ export default function App() {
         neuralCutoutUrl: result.cutoutDataUrl,
         neuralDepthUrl: null,
       }));
+      setTurnaround((prev) => ({
+        ...prev,
+        front: { ...prev.front, cutoutUrl: result.cutoutDataUrl, status: 'ready', error: null },
+      }));
+      setVerifiedPersonCutouts(null);
     } else {
       setImgSettings((s) => ({
         ...s,
@@ -2776,7 +2794,7 @@ export default function App() {
                               setCheckPeopleOpen(true);
                               const rawSrc = editedFrontImage || frontImage;
                               if (!rawSrc) return;
-                              let cutUrl = imgSettings.neuralCutoutUrl;
+                              let cutUrl = (imgSettings.bgRemoved && cutoutPreview) || imgSettings.neuralCutoutUrl;
                               if (!cutUrl) {
                                 const rmbg = await runNeuralRemoveBgRequest(rawSrc);
                                 if (rmbg?.cutoutDataUrl) {
@@ -4265,7 +4283,12 @@ export default function App() {
       <CheckPeopleModal
         open={checkPeopleOpen}
         isPreparing={isRemovingBg || isAnalyzingImage}
-        cutoutDataUrl={imgSettings.neuralCutoutUrl || editedFrontImage || frontImage}
+        cutoutDataUrl={
+          (imgSettings.bgRemoved && cutoutPreview) ||
+          imgSettings.neuralCutoutUrl ||
+          editedFrontImage ||
+          frontImage
+        }
         detectedSubjects={recognition?.detectedSubjects ?? imgSettings.aiRecognition?.detectedSubjects ?? []}
         onClose={() => setCheckPeopleOpen(false)}
         onApply={(isolated) => {
@@ -4273,7 +4296,11 @@ export default function App() {
           setSplitSubjectsWithAi(true);
         }}
         onReanalyzeWithGemini={() => {
-          const target = imgSettings.neuralCutoutUrl || editedFrontImage || frontImage;
+          const target =
+            (imgSettings.bgRemoved && cutoutPreview) ||
+            imgSettings.neuralCutoutUrl ||
+            editedFrontImage ||
+            frontImage;
           if (target) void analyzeUploadedImage(target);
         }}
       />
