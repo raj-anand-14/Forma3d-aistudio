@@ -667,39 +667,34 @@ export default function App() {
         body: JSON.stringify({ dataUrl: payloadUrl }),
       });
       const data = await safeJsonResponse<{ recognition?: ImageRecognitionResult; error?: string }>(res);
+      let rec: ImageRecognitionResult;
+
       if (!data) {
-        // Static GitHub Pages mode: run real Xenova/clip-vit-base-patch32 neural recognition directly in browser!
-        const browserRec = await runBrowserClipRecognition(payloadUrl);
-        setRecognition(browserRec);
-        setSubjectType(browserRec.category);
-        if (browserRec.category === 'group' || (browserRec.detectedSubjects?.length ?? 0) >= 2) {
-          setGenMode('group');
-          setSplitSubjectsWithAi(true);
-        } else {
-          setGenMode((prev) => (prev === 'text' ? 'single' : prev));
-        }
-        setPrompt(browserRec.subjectName);
-        setImgSettings((s) => ({ ...s, maskMode: 'ai_foreground', aiRecognition: browserRec }));
-        return;
-      }
-      if (!res.ok || !data.recognition) {
+        // Static / Browser mode: run CLIP + instance detection directly in browser
+        rec = await runBrowserClipRecognition(payloadUrl);
+      } else if (!res.ok || !data.recognition) {
         throw new Error(String(data.error || `Recognition failed (${res.status})`));
+      } else {
+        rec = data.recognition;
       }
-      const rec = data.recognition as ImageRecognitionResult;
+
       setRecognition(rec);
       setSubjectType(rec.category);
-      if (rec.category === 'group' || (rec.detectedSubjects?.length ?? 0) >= 2) {
+      setPrompt(rec.subjectName);
+      setImgSettings((s) => ({ ...s, maskMode: 'ai_foreground', aiRecognition: rec }));
+
+      // Automatically segment individual person cutouts when 2+ people are detected
+      const subjects = (rec.detectedSubjects ?? []).filter((s) => s && s.name);
+      if (rec.category === 'group' || subjects.length >= 2) {
         setGenMode('group');
         setSplitSubjectsWithAi(true);
+        const isolated = await isolateBrowserSubjects(payloadUrl, subjects);
+        if (isolated.length >= 2) {
+          setVerifiedPersonCutouts(isolated);
+        }
       } else {
         setGenMode((prev) => (prev === 'text' ? 'single' : prev));
       }
-      setPrompt(rec.subjectName);
-      setImgSettings((s) => ({
-        ...s,
-        maskMode: 'ai_foreground',
-        aiRecognition: rec,
-      }));
     } catch (err) {
       setAnalyzeError(err instanceof Error ? err.message : 'Could not analyze image.');
     } finally {
@@ -1142,7 +1137,16 @@ export default function App() {
         setIsSynthesizingViews(false);
       }
     },
-    [frontImage, imgSettings, recognition, qualityTier, prompt, seed, runNeuralRemoveBgRequest],
+    [
+      frontImage,
+      imgSettings,
+      recognition,
+      qualityTier,
+      prompt,
+      seed,
+      verifiedPersonCutouts,
+      runNeuralRemoveBgRequest,
+    ],
   );
 
   const handleAngleOverrideUpload = async (
@@ -1519,36 +1523,38 @@ export default function App() {
 
           let validIsolated: Array<{ subj: (typeof detectedSubjects)[number]; cutoutUrl: string }> =
             verifiedPersonCutouts && verifiedPersonCutouts.length >= 2 ? verifiedPersonCutouts : [];
-          const isolatedList =
-            validIsolated.length >= 2
-              ? []
-              : await Promise.all(
-            detectedSubjects.map(async (subj) => {
-              try {
-                const isoRes = await fetch('/api/isolate-subject', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    frontDataUrl: prep.cutoutUrl || prep.preparedFor3DUrl,
-                    subject: subj,
-                    otherSubjects: detectedSubjects.filter((o) => o.id !== subj.id),
-                    qualityTier,
-                  }),
-                });
-                const isoJson = await safeJsonResponse<{ cutoutDataUrl?: string }>(isoRes);
-                if (isoRes.ok && isoJson?.cutoutDataUrl) {
-                  return { subj, cutoutUrl: String(isoJson.cutoutDataUrl) };
-                }
-              } catch (isoErr) {
-                console.warn(`[Isolate] ${subj.name} skipped:`, isoErr);
-              }
-              return null;
-            }),
-          );
 
-          validIsolated = isolatedList.filter(
-            (x): x is { subj: (typeof detectedSubjects)[number]; cutoutUrl: string } => Boolean(x),
-          );
+          if (validIsolated.length < 2) {
+            const isolatedList = await Promise.all(
+              detectedSubjects.map(async (subj) => {
+                try {
+                  const isoRes = await fetch('/api/isolate-subject', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      frontDataUrl: prep.cutoutUrl || prep.preparedFor3DUrl,
+                      subject: subj,
+                      otherSubjects: detectedSubjects.filter((o) => o.id !== subj.id),
+                      qualityTier,
+                    }),
+                  });
+                  const isoJson = await safeJsonResponse<{ cutoutDataUrl?: string }>(isoRes);
+                  if (isoRes.ok && isoJson?.cutoutDataUrl) {
+                    return { subj, cutoutUrl: String(isoJson.cutoutDataUrl) };
+                  }
+                } catch (isoErr) {
+                  console.warn(`[Isolate] ${subj.name} skipped:`, isoErr);
+                }
+                return null;
+              }),
+            );
+
+            validIsolated = isolatedList.filter(
+              (x): x is { subj: (typeof detectedSubjects)[number]; cutoutUrl: string } => Boolean(x),
+            );
+          }
+
+          // Browser fallback if server endpoint is unavailable or returned fewer than 2 cutouts
           if (validIsolated.length < 2) {
             validIsolated = await isolateBrowserSubjects(
               prep.cutoutUrl || prep.preparedFor3DUrl,
@@ -1557,6 +1563,7 @@ export default function App() {
           }
 
           if (validIsolated.length >= 2) {
+            setVerifiedPersonCutouts(validIsolated);
             const sceneSubjects: SceneSubjectAsset[] = [];
             let lastLabel = 'TripoSG + PBR';
             const perSpan = Math.floor(68 / validIsolated.length);
