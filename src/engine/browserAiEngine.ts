@@ -678,11 +678,14 @@ export async function computePersonAssignmentMap(
         const bgDepth = meanDepths[bgS];
         const fgDepth = meanDepths[fgS];
         const midDepth = (bgDepth + fgDepth) * 0.5;
+        const relY = (y - minY) / Math.max(1, maxY - minY);
         const belongsToFg =
-          y > h * 0.74
+          relY > 0.75
             ? dVal >= midDepth + 10 || (fgS > bgS ? x >= minX + bw * 0.46 : x <= minX + bw * 0.54)
-            : y > h * 0.62
-              ? (tex > 24 && lum > 54 && dVal >= bgDepth - 4) || dVal >= midDepth + 14
+            : relY > 0.60
+              ? (tex > 18 && lum > 44 && dVal >= bgDepth - 6) ||
+                dVal >= midDepth + 6 ||
+                (fgS > bgS ? x >= minX + bw * 0.48 : x <= minX + bw * 0.52)
               : dVal >= bgDepth + 8 || (tex > 22 && lum > 46 && dVal >= bgDepth - 10);
         labels[idx] = (belongsToFg ? fgS : bgS) + 1;
       } else {
