@@ -4272,6 +4272,10 @@ export default function App() {
           setVerifiedPersonCutouts(isolated);
           setSplitSubjectsWithAi(true);
         }}
+        onReanalyzeWithGemini={() => {
+          const target = imgSettings.neuralCutoutUrl || editedFrontImage || frontImage;
+          if (target) void analyzeUploadedImage(target);
+        }}
       />
 
       <PipelineModal

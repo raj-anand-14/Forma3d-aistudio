@@ -680,7 +680,7 @@ export async function computePersonAssignmentMap(
         const midDepth = (bgDepth + fgDepth) * 0.5;
         const belongsToFg =
           y > h * 0.74
-            ? dVal >= midDepth + 10
+            ? dVal >= midDepth + 10 || (fgS > bgS ? x >= minX + bw * 0.46 : x <= minX + bw * 0.54)
             : y > h * 0.62
               ? (tex > 24 && lum > 54 && dVal >= bgDepth - 4) || dVal >= midDepth + 14
               : dVal >= bgDepth + 8 || (tex > 22 && lum > 46 && dVal >= bgDepth - 10);
@@ -1590,7 +1590,7 @@ export async function runBrowserClipRecognition(imageDataUrl: string): Promise<I
           name: `Background ${top.subjectClass}`,
           role: `Secondary subject recessed behind on the ${bgSide}`,
           depthLayer: 'background',
-          bbox: bgSide === 'left' ? [50, 10, 1000, 560] : [50, 440, 1000, 990],
+          bbox: bgSide === 'left' ? [50, 10, 1000, 500] : [50, 500, 1000, 990],
           xOffset: bgSide === 'left' ? -0.26 : 0.26,
           zOffset: -0.28,
           relativeScale: 0.9,

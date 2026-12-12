@@ -3,6 +3,8 @@ import { X, Undo2, RotateCcw, Check } from 'lucide-react';
 import {
   computePersonAssignmentMap,
   buildCutoutsFromPersonMap,
+  getBrowserGeminiKey,
+  setBrowserGeminiKey,
   type PersonAssignmentMap,
 } from '../engine/browserAiEngine';
 import type { DetectedSceneSubject } from '../types/studio';
@@ -14,6 +16,7 @@ interface CheckPeopleModalProps {
   detectedSubjects: DetectedSceneSubject[];
   onClose: () => void;
   onApply: (isolated: Array<{ subj: DetectedSceneSubject; cutoutUrl: string }>) => void;
+  onReanalyzeWithGemini?: () => void;
 }
 
 const PERSON_COLORS: Array<{ dot: string; rgb: [number, number, number]; label: string }> = [
@@ -29,6 +32,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   detectedSubjects,
   onClose,
   onApply,
+  onReanalyzeWithGemini,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [mapState, setMapState] = useState<PersonAssignmentMap | null>(null);
@@ -36,6 +40,8 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   const [undoStack, setUndoStack] = useState<Uint8Array[]>([]);
   const [initialLabels, setInitialLabels] = useState<Uint8Array | null>(null);
   const [loading, setLoading] = useState(false);
+  const [inlineGeminiKey, setInlineGeminiKey] = useState('');
+  const [hasGeminiKey, setHasGeminiKey] = useState(() => Boolean(getBrowserGeminiKey()));
 
   useEffect(() => {
     if (!open || isPreparing || !cutoutDataUrl) return;
@@ -184,6 +190,30 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
         </div>
 
         <div className="px-5 py-2 flex flex-wrap items-center gap-2">
+          {!hasGeminiKey && onReanalyzeWithGemini && (
+            <div className="w-full mb-1 flex items-center gap-2 rounded-lg bg-amber-500/10 border border-amber-400/30 px-3 py-1.5 text-[11px] text-amber-200">
+              <span className="shrink-0">Gemini key not saved in browser:</span>
+              <input
+                type="password"
+                value={inlineGeminiKey}
+                onChange={(e) => setInlineGeminiKey(e.target.value)}
+                placeholder="Paste Gemini API key..."
+                className="flex-1 min-w-0 bg-[#0d1017] border border-white/15 rounded px-2 py-0.5 text-[11px] text-white"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!inlineGeminiKey.trim()) return;
+                  setBrowserGeminiKey(inlineGeminiKey.trim());
+                  setHasGeminiKey(true);
+                  onReanalyzeWithGemini();
+                }}
+                className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-semibold hover:bg-amber-300 transition shrink-0"
+              >
+                Save &amp; Detect
+              </button>
+            </div>
+          )}
           {Array.from({ length: Math.min(3, subjectCount) }).map((_, idx) => {
             const pNum = idx + 1;
             const style = PERSON_COLORS[idx];
