@@ -1457,8 +1457,13 @@ export default function App() {
           progressSpan: number,
           stagePrefix: string,
         ): Promise<{ glbProxyUrl: string; providerLabel: string }> => {
-          // Priority #0: Tripo3D v3.1 API (if configured in browser storage / API Keys)
-          if (getBrowserTripoKey() && (cloudProvider === 'tripo' || cloudProvider === 'auto')) {
+          // Priority #0 (Static / GitHub Pages only): Tripo3D v3.1 browser client
+          // On localhost (server.ts), let /api/cloud-3d/start handle TRIPO_API_KEY server-side with zero CORS!
+          if (
+            !capabilities?.cloudProviders?.tripo &&
+            getBrowserTripoKey() &&
+            (cloudProvider === 'tripo' || cloudProvider === 'auto')
+          ) {
             const tripoRes = await runBrowserTripo3D({
               frontDataUrl: payload.frontDataUrl,
               backDataUrl: payload.backDataUrl,
@@ -1474,7 +1479,11 @@ export default function App() {
 
           // If the user configured a Google Colab / Kaggle GPU worker URL in browser storage, use it directly
           // (works on both GitHub Pages and localhost without shared ZeroGPU quota limits!)
-          if (getBrowserWorkerUrl() && (cloudProvider === 'kaggle' || cloudProvider === 'auto')) {
+          if (
+            !capabilities?.cloudProviders?.tripo &&
+            getBrowserWorkerUrl() &&
+            (cloudProvider === 'kaggle' || cloudProvider === 'auto')
+          ) {
             const workerRes = await runBrowserWorker3D({
               frontDataUrl: payload.frontDataUrl,
               backDataUrl: payload.backDataUrl,

@@ -123,6 +123,7 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
       })
       .then((d) => {
         setStaticMode(false);
+        setBrowserTripoKey(null);
         if (d?.settings) setStatusMap(d.settings);
       })
       .catch(() => {
@@ -173,8 +174,7 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
       return;
     }
 
-    // Also mirror keys in browser localStorage so direct browser calls work seamlessly
-    if (tripoVal) setBrowserTripoKey(tripoVal);
+    // Mirror worker URL/token in browser localStorage for Colab direct calls; keep Tripo server-side on localhost
     if (wUrlVal) setBrowserWorkerUrl(wUrlVal);
     if (wTokVal) setBrowserWorkerToken(wTokVal);
 
