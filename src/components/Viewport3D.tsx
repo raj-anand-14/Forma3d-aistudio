@@ -992,8 +992,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
       const mat = new THREE.ShaderMaterial({
         transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
+        depthWrite: true,
+        blending: THREE.NormalBlending,
         uniforms: {
           uTime: { value: genAnimClockRef.current },
           uFocus: { value: Math.max(0.08, genProgressRef.current / 100) },
@@ -1012,32 +1012,30 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
           void main() {
             vec3 pos = position;
-            // Cohesive liquid-water harmonic wave that dampens & sharpens as generation focuses (no scattering)
-            float waveAmp = mix(0.022, 0.004, uFocus);
-            float ripple = sin(pos.y * 5.2 - uTime * 2.4 + aPhase) * 0.65
-                         + cos(pos.x * 4.6 + uTime * 1.9 + aPhase * 0.7) * 0.35;
-            pos.x += ripple * waveAmp * 0.45;
-            pos.z += cos(pos.y * 4.4 - uTime * 2.1 + aPhase) * waveAmp;
+            // Subtle cohesive water-surface shimmer that focuses cleanly without scattering
+            float waveAmp = mix(0.012, 0.002, uFocus);
+            float ripple = sin(pos.y * 5.0 - uTime * 2.2 + aPhase) * 0.65
+                         + cos(pos.x * 4.5 + uTime * 1.8 + aPhase * 0.7) * 0.35;
+            pos.x += ripple * waveAmp * 0.4;
+            pos.z += cos(pos.y * 4.2 - uTime * 2.0 + aPhase) * waveAmp;
 
             vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
             vec4 clipPos = projectionMatrix * mvPosition;
             vec2 ndc = clipPos.xy / max(0.001, clipPos.w);
 
-            // Interactive cursor water-lens focus & glow
             float cursorDist = length(ndc - uPointer);
-            float cursorFocus = exp(-cursorDist * cursorDist * 9.0);
+            float cursorFocus = exp(-cursorDist * cursorDist * 10.0);
 
-            // Traveling vertical focus scan band
-            float scanY = 1.05 + sin(uTime * 1.15) * 0.95;
-            float scanBand = exp(-pow((pos.y - scanY) * 3.4, 2.0));
+            float scanY = 1.05 + sin(uTime * 1.1) * 0.95;
+            float scanBand = exp(-pow((pos.y - scanY) * 4.0, 2.0));
 
-            vGlow = clamp(0.45 + 0.35 * uFocus + 0.45 * scanBand + 0.55 * cursorFocus, 0.0, 1.35);
-            vec3 waterTint = vec3(0.32, 0.90, 1.00);
-            vec3 focusedCol = mix(mix(waterTint, aColor, 0.42 + 0.58 * uFocus), vec3(0.85, 0.98, 1.0), scanBand * 0.35 + cursorFocus * 0.30);
-            vColor = focusedCol;
+            vGlow = clamp(0.78 + 0.16 * uFocus + 0.20 * scanBand + 0.25 * cursorFocus, 0.0, 1.0);
+            vec3 aquaGlow = vec3(0.45, 0.88, 0.98);
+            vec3 silverBase = mix(vec3(0.68, 0.76, 0.85), aColor, 0.35 + 0.65 * uFocus);
+            vColor = mix(silverBase, aquaGlow, scanBand * 0.42 + cursorFocus * 0.45);
 
-            float baseSize = mix(24.0, 17.0, uFocus) + scanBand * 6.0 + cursorFocus * 8.0;
-            gl_PointSize = clamp((baseSize * uPixelRatio) / max(0.5, -mvPosition.z), 2.0, 18.0);
+            float baseSize = mix(10.5, 7.5, uFocus) + scanBand * 2.5 + cursorFocus * 3.0;
+            gl_PointSize = clamp((baseSize * uPixelRatio) / max(0.5, -mvPosition.z), 1.8, 7.5);
             gl_Position = clipPos;
           }
         `,
@@ -1049,10 +1047,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             vec2 c = gl_PointCoord - vec2(0.5);
             float d = length(c);
             if (d > 0.5) discard;
-            float softHalo = exp(-d * d * 14.0);
-            float core = smoothstep(0.28, 0.0, d);
-            float alpha = clamp((softHalo * 0.62 + core * 0.55) * vGlow, 0.0, 1.0);
-            gl_FragColor = vec4(vColor * (0.85 + core * 0.55), alpha);
+            float circle = smoothstep(0.5, 0.18, d);
+            gl_FragColor = vec4(vColor, circle * vGlow);
           }
         `,
       });
@@ -1101,8 +1097,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         const ptsList: number[] = [];
         const colList: number[] = [];
         const phaseList: number[] = [];
-        for (let y = minY; y <= maxY; y++) {
-          for (let x = minX; x <= maxX; x++) {
+        for (let y = minY; y <= maxY; y += 2) {
+          for (let x = minX; x <= maxX; x += 2) {
             const idx = (y * S + x) * 4;
             const a = px[idx + 3];
             if (a < 80) continue;
@@ -1112,19 +1108,27 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             const gC = px[idx + 1] / 255;
             const bC = px[idx + 2] / 255;
             const lum = rC * 0.299 + gC * 0.587 + bC * 0.114;
-            const radial = Math.max(0.06, 1 - Math.hypot(u * 1.9, (v - 0.5) * 1.9) * 0.72);
+            const radial = Math.max(0.05, 1 - Math.hypot(u * 1.85, (v - 0.5) * 1.85) * 0.72);
             const h1 = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
             const rnd1 = h1 - Math.floor(h1) - 0.5;
             const h2 = Math.sin(x * 39.346 + y * 11.135) * 24634.6345;
             const rnd2 = h2 - Math.floor(h2) - 0.5;
-            const zThick = radial * 0.36 + lum * 0.12;
-            const jx = rnd1 * 0.010;
-            const jy = rnd2 * 0.010;
+            const zThick = radial * 0.26 + lum * 0.08;
+            const jx = rnd1 * 0.012;
+            const jy = rnd2 * 0.012;
 
-            for (const sign of [1, -1]) {
-              ptsList.push(u * worldW + jx, v * worldH + 0.08 + jy, sign * (zThick + rnd1 * 0.05));
-              colList.push(0.28 + rC * 0.72, 0.35 + gC * 0.65, 0.42 + bC * 0.58);
-              phaseList.push((rnd1 + 0.5) * Math.PI * 2);
+            // Filled volumetric depth slices (front, mid-interior, back) so 3D rotation is solid, not hollow ()
+            const depthSlices = [-1.0, -0.45, 0.0, 0.45, 1.0];
+            for (let s = 0; s < depthSlices.length; s++) {
+              const df = depthSlices[s];
+              const depthShade = 0.72 + (df + 1.0) * 0.14;
+              ptsList.push(u * worldW + jx, v * worldH + 0.08 + jy, df * zThick + rnd1 * 0.025);
+              colList.push(
+                Math.min(1, (0.28 + rC * 0.72) * depthShade),
+                Math.min(1, (0.34 + gC * 0.66) * depthShade),
+                Math.min(1, (0.40 + bC * 0.60) * depthShade),
+              );
+              phaseList.push((rnd1 + 0.5 + s * 0.2) * Math.PI * 2);
             }
           }
         }
@@ -1557,15 +1561,13 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         </div>
       </div>
 
-      {/* Collapsible Bottom Tripo-Style Hero Copy + Material Pill + Action Bar (stacked in one flex column so text never overlaps controls) */}
+      {/* Collapsible Bottom Tripo-Style Hero Copy + Material Pill + Action Bar */}
       <div
-        className={`absolute left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2 transition-transform duration-200 ease-out ${
-          hudCollapsed ? 'bottom-2 translate-y-[calc(100%-30px)]' : 'bottom-3 translate-y-0'
-        }`}
+        className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2"
         style={{ maxWidth: 'min(960px, 96%)' }}
       >
         {/* Ready-for-New-3D-Model Hero Copy (sits cleanly right above the shading pill) */}
-        {!modelGroup && !isGenerating && (
+        {!hudCollapsed && !modelGroup && !isGenerating && (
           <div className="pointer-events-none flex flex-col items-center text-center px-4 mb-1">
             <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight drop-shadow">
               Ready for a new 3D model?
@@ -1593,12 +1595,15 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         <button
           type="button"
           onClick={() => setHudCollapsed((p) => !p)}
-          className="flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-[#181b24]/90 border border-white/10 text-[10px] font-medium text-slate-400 hover:text-white transition-colors whitespace-nowrap"
+          className="flex items-center gap-1 px-3 py-1 rounded-md bg-[#181b24]/95 border border-white/15 text-[11px] font-medium text-slate-300 hover:text-white hover:border-cyan-400/50 transition-colors whitespace-nowrap shadow-lg"
           title="Toggle viewport controls (H)"
         >
-          {hudCollapsed ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+          {hudCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           {hudCollapsed ? 'Show Controls' : 'Hide Controls'}
         </button>
+
+        {!hudCollapsed && (
+          <>
 
         {/* Material & Environment Quick Orbs (single compact horizontal pill) */}
         <div className="flex flex-nowrap items-center gap-2 px-3 py-1.5 rounded-2xl bg-[#131924]/95 border border-white/10 shadow-xl max-w-full overflow-x-auto">
@@ -1739,6 +1744,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             Export
           </button>
         </div>
+          </>
+        )}
       </div>
     </div>
   );
