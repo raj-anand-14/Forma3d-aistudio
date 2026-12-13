@@ -2811,39 +2811,67 @@ async function synthesizeWithMvAdapterServer(
 
       if (chosen === 'tripo') {
         const apiKey = getValidSecret('TRIPO_API_KEY');
-        const imgBuf = Buffer.from(parsed.data, 'base64');
-        const ext = parsed.mimeType.includes('png') ? 'png' : 'jpg';
-        const form = new FormData();
-        form.append('file', new Blob([new Uint8Array(imgBuf)], { type: parsed.mimeType }), `input.${ext}`);
-
-        const upRes = await fetch('https://openapi.tripo3d.ai/v2/openapi/upload', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${apiKey}` },
-          body: form,
-        });
-        const upJson = (await upRes.json()) as {
-          code?: number;
-          data?: { image_token?: string };
-          message?: string;
+        const uploadTripoFile = async (dataUrl: string, name: string): Promise<string> => {
+          const p = parseDataUrl(dataUrl);
+          if (!p) throw new Error(`Invalid image data URL for ${name}`);
+          const buf = Buffer.from(p.data, 'base64');
+          const ext = p.mimeType.includes('png') ? 'png' : 'jpg';
+          const form = new FormData();
+          form.append('file', new Blob([new Uint8Array(buf)], { type: p.mimeType }), `${name}.${ext}`);
+          const upRes = await fetch('https://openapi.tripo3d.ai/v3/files', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${apiKey}` },
+            body: form,
+          });
+          const upJson = (await upRes.json()) as {
+            data?: { file_token?: string; image_token?: string };
+            file_token?: string;
+            message?: string;
+          };
+          const tok = upJson?.data?.file_token || upJson?.data?.image_token || upJson?.file_token;
+          if (!upRes.ok || !tok) {
+            throw new Error(upJson?.message || `Tripo3D upload failed (${upRes.status}).`);
+          }
+          return tok;
         };
-        const fileToken = upJson?.data?.image_token;
-        if (!upRes.ok || !fileToken) {
-          throw new Error(upJson?.message || `Tripo3D upload failed (${upRes.status}).`);
-        }
 
-        const taskRes = await fetch('https://openapi.tripo3d.ai/v3/generation/image-to-model', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: 'v3.1-20260211',
-            input: { type: 'file_token', file_token: fileToken },
-            texture_alignment: 'original_image',
-            enable_image_autofix: true,
-          }),
-        });
+        const frontToken = await uploadTripoFile(frontDataUrl, 'front');
+        const extraViews = [
+          { key: 'left', url: leftDataUrl },
+          { key: 'back', url: backDataUrl },
+          { key: 'right', url: rightDataUrl },
+        ].filter((v): v is { key: string; url: string } => Boolean(v.url && v.url.startsWith('data:')));
+
+        const taskRes =
+          extraViews.length >= 1
+            ? await fetch('https://openapi.tripo3d.ai/v3/generation/multiview-to-model', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${apiKey}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  model: 'v3.1-20260211',
+                  files: [frontToken, ...(await Promise.all(extraViews.map((v) => uploadTripoFile(v.url, v.key))))].map(
+                    (ft) => ({ file_token: ft }),
+                  ),
+                  texture_alignment: 'original_image',
+                }),
+              })
+            : await fetch('https://openapi.tripo3d.ai/v3/generation/image-to-model', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${apiKey}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  model: 'v3.1-20260211',
+                  input: { type: 'file_token', file_token: frontToken },
+                  texture_alignment: 'original_image',
+                  enable_image_autofix: true,
+                }),
+              });
+
         const taskJson = (await taskRes.json()) as {
           data?: { task_id?: string };
           message?: string;
@@ -2856,13 +2884,19 @@ async function synthesizeWithMvAdapterServer(
         cloudJobs.set(jobId, {
           id: jobId,
           provider: 'tripo',
-          modelLabel: 'Tripo3D v3.1',
+          modelLabel: extraViews.length >= 1 ? 'Tripo3D v3.1 (Multi-View)' : 'Tripo3D v3.1',
           upstreamId: taskId,
           status: 'queued',
           progress: 12,
           createdAt: Date.now(),
         });
-        res.json({ jobId, provider: 'tripo', modelLabel: 'Tripo3D v3.1', status: 'queued', progress: 12 });
+        res.json({
+          jobId,
+          provider: 'tripo',
+          modelLabel: extraViews.length >= 1 ? 'Tripo3D v3.1 (Multi-View)' : 'Tripo3D v3.1',
+          status: 'queued',
+          progress: 12,
+        });
         return;
       }
 

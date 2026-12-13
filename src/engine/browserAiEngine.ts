@@ -9,6 +9,24 @@ const BROWSER_HF_TOKEN_KEY = 'forma3d_browser_hf_token';
 const BROWSER_GEMINI_KEY = 'forma3d_browser_gemini_key';
 const BROWSER_WORKER_URL_KEY = 'forma3d_gpu_worker_url';
 const BROWSER_WORKER_TOKEN_KEY = 'forma3d_gpu_worker_token';
+const BROWSER_TRIPO_KEY = 'forma3d_browser_tripo_key';
+
+export function getBrowserTripoKey(): string {
+  try {
+    return (localStorage.getItem(BROWSER_TRIPO_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setBrowserTripoKey(key: string | null): void {
+  try {
+    if (!key || !key.trim()) localStorage.removeItem(BROWSER_TRIPO_KEY);
+    else localStorage.setItem(BROWSER_TRIPO_KEY, key.trim());
+  } catch {
+    // ignore
+  }
+}
 
 export function getBrowserWorkerUrl(): string {
   try {
@@ -295,6 +313,165 @@ export async function runBrowserWorkerSynthesizeViews(params: {
     seed,
   });
   return { views: single.views, source: 'ai_synthesized', modelUsed: single.modelUsed };
+}
+
+export async function runBrowserTripo3D(params: {
+  frontDataUrl: string;
+  backDataUrl?: string;
+  leftDataUrl?: string;
+  rightDataUrl?: string;
+  onProgress?: (pct: number, stage: string) => void;
+}): Promise<{ glbBlobUrl: string; providerLabel: string }> {
+  const apiKey = getBrowserTripoKey();
+  if (!apiKey) throw new Error('Tripo3D API key not configured.');
+
+  const workerBase = getBrowserWorkerUrl();
+  const workerTok = getBrowserWorkerToken();
+
+  // If a Colab/Kaggle worker URL is connected, proxy Tripo3D through it (0 VRAM, bypasses GitHub Pages CORS)
+  if (workerBase) {
+    params.onProgress?.(12, 'Uploading views to Tripo3D v3.1 via worker proxy...');
+    const wHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(workerTok ? { Authorization: `Bearer ${workerTok}` } : {}),
+    };
+    const startRes = await fetch(`${workerBase}/tripo-proxy/start`, {
+      method: 'POST',
+      headers: wHeaders,
+      body: JSON.stringify({
+        apiKey,
+        frontDataUrl: params.frontDataUrl,
+        backDataUrl: params.backDataUrl,
+        leftDataUrl: params.leftDataUrl,
+        rightDataUrl: params.rightDataUrl,
+      }),
+    });
+    if (startRes.ok) {
+      const { taskId, isMultiView } = (await startRes.json()) as { taskId?: string; isMultiView?: boolean };
+      if (!taskId) throw new Error('Tripo3D proxy did not return a taskId.');
+      const label = isMultiView ? 'Tripo3D v3.1 (Multi-View)' : 'Tripo3D v3.1';
+      for (let i = 0; i < 120; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const stRes = await fetch(`${workerBase}/tripo-proxy/task/${taskId}`, {
+          headers: {
+            ...(workerTok ? { Authorization: `Bearer ${workerTok}` } : {}),
+            'X-Tripo-Key': apiKey,
+          },
+        });
+        if (!stRes.ok) continue;
+        const st = (await stRes.json()) as {
+          status?: string;
+          progress?: number;
+          modelUrl?: string;
+          error?: string;
+        };
+        const pct = Math.max(15, Math.min(92, Number(st.progress || 20 + i * 2)));
+        params.onProgress?.(pct, `${label} building 3D mesh & PBR textures...`);
+        if (st.status === 'failed') throw new Error(st.error || 'Tripo3D generation failed.');
+        if (st.status === 'succeeded' && st.modelUrl) {
+          params.onProgress?.(95, 'Downloading Tripo3D .GLB...');
+          const dlRes = await fetch(`${workerBase}/tripo-proxy/download?url=${encodeURIComponent(st.modelUrl)}`, {
+            headers: workerTok ? { Authorization: `Bearer ${workerTok}` } : {},
+          });
+          if (!dlRes.ok) throw new Error(`Tripo3D GLB download failed (${dlRes.status}).`);
+          const blob = await dlRes.blob();
+          return { glbBlobUrl: URL.createObjectURL(blob), providerLabel: label };
+        }
+      }
+      throw new Error('Tripo3D generation timed out.');
+    }
+  }
+
+  // Direct browser attempt (works if Tripo CORS allows it; otherwise guide user to localhost or proxy)
+  try {
+    params.onProgress?.(12, 'Uploading views to Tripo3D v3.1...');
+    const uploadDirect = async (dataUrl: string, name: string): Promise<string> => {
+      const resp = await fetch(dataUrl);
+      const blob = await resp.blob();
+      const form = new FormData();
+      form.append('file', blob, `${name}.png`);
+      const up = await fetch('https://openapi.tripo3d.ai/v3/files', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: form,
+      });
+      const upJson = (await up.json()) as {
+        data?: { file_token?: string; image_token?: string };
+        file_token?: string;
+        message?: string;
+      };
+      const tok = upJson?.data?.file_token || upJson?.data?.image_token || upJson?.file_token;
+      if (!up.ok || !tok) throw new Error(upJson?.message || `Tripo3D upload failed (${up.status}).`);
+      return tok;
+    };
+
+    const frontToken = await uploadDirect(params.frontDataUrl, 'front');
+    const extras = [params.leftDataUrl, params.backDataUrl, params.rightDataUrl].filter((u): u is string =>
+      Boolean(u && u.startsWith('data:')),
+    );
+    let taskRes: Response;
+    const isMultiView = extras.length >= 1;
+    if (isMultiView) {
+      const mvTokens = await Promise.all(extras.map((u, idx) => uploadDirect(u, `view_${idx}`)));
+      taskRes = await fetch('https://openapi.tripo3d.ai/v3/generation/multiview-to-model', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'v3.1-20260211',
+          files: [frontToken, ...mvTokens].map((ft) => ({ file_token: ft })),
+          texture_alignment: 'original_image',
+        }),
+      });
+    } else {
+      taskRes = await fetch('https://openapi.tripo3d.ai/v3/generation/image-to-model', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'v3.1-20260211',
+          input: { type: 'file_token', file_token: frontToken },
+          texture_alignment: 'original_image',
+          enable_image_autofix: true,
+        }),
+      });
+    }
+    const taskJson = (await taskRes.json()) as { data?: { task_id?: string }; message?: string };
+    const taskId = taskJson?.data?.task_id;
+    if (!taskRes.ok || !taskId) throw new Error(taskJson?.message || `Tripo3D task failed (${taskRes.status}).`);
+    const label = isMultiView ? 'Tripo3D v3.1 (Multi-View)' : 'Tripo3D v3.1';
+    for (let i = 0; i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const stRes = await fetch(`https://openapi.tripo3d.ai/v3/tasks/${taskId}`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      const stJson = (await stRes.json()) as {
+        data?: { status?: string; progress?: number; output?: { model_url?: string; pbr_model?: string; model?: string } };
+        message?: string;
+      };
+      const st = String(stJson?.data?.status || '').toLowerCase();
+      params.onProgress?.(
+        Math.max(15, Math.min(92, Number(stJson?.data?.progress || 20 + i * 2))),
+        `${label} building 3D mesh & PBR textures...`,
+      );
+      if (st === 'success' || st === 'succeeded') {
+        const modelUrl = stJson?.data?.output?.model_url || stJson?.data?.output?.pbr_model || stJson?.data?.output?.model;
+        if (!modelUrl) throw new Error('Tripo3D completed without a GLB URL.');
+        const glbRes = await fetch(modelUrl);
+        return { glbBlobUrl: URL.createObjectURL(await glbRes.blob()), providerLabel: label };
+      }
+      if (st === 'failed' || st === 'cancelled') {
+        throw new Error(stJson?.message || 'Tripo3D generation failed.');
+      }
+    }
+    throw new Error('Tripo3D timed out.');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/failed to fetch|cors|network/i.test(msg)) {
+      throw new Error(
+        'Tripo3D API blocks direct browser CORS on GitHub Pages. Connect any Colab URL (even free T4, uses 0 VRAM as proxy) or run locally (npm run dev).',
+      );
+    }
+    throw err;
+  }
 }
 
 export async function runBrowserWorker3D(params: {

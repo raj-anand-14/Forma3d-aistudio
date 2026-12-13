@@ -49,6 +49,7 @@ import { loadGlbToStudioGroup, loadSceneSubjectsToStudioGroup } from './engine/g
 import {
   getBrowserGeminiKey,
   getBrowserHfToken,
+  getBrowserTripoKey,
   getBrowserWorkerUrl,
   isolateBrowserSubjects,
   runBrowserClipRecognition,
@@ -56,6 +57,7 @@ import {
   runBrowserFreeHf3D,
   runBrowserMvAdapterMultiView,
   runBrowserRmbg,
+  runBrowserTripo3D,
   runBrowserWorker3D,
   runBrowserWorkerSynthesizeViews,
   runBrowserZero123MultiView,
@@ -1451,6 +1453,26 @@ export default function App() {
           progressSpan: number,
           stagePrefix: string,
         ): Promise<{ glbProxyUrl: string; providerLabel: string }> => {
+          // Priority #0: Tripo3D v3.1 API (if configured in browser storage / API Keys)
+          if (getBrowserTripoKey() && (cloudProvider === 'tripo' || cloudProvider === 'auto')) {
+            try {
+              const tripoRes = await runBrowserTripo3D({
+                frontDataUrl: payload.frontDataUrl,
+                backDataUrl: payload.backDataUrl,
+                leftDataUrl: payload.leftDataUrl,
+                rightDataUrl: payload.rightDataUrl,
+                onProgress: (pct, stage) => {
+                  setGenProgress(Math.min(96, Math.round(progressBase + (pct / 100) * progressSpan)));
+                  setGenStage(`${stagePrefix}${stage}`);
+                },
+              });
+              return { glbProxyUrl: tripoRes.glbBlobUrl, providerLabel: tripoRes.providerLabel };
+            } catch (tripoErr) {
+              if (!getBrowserWorkerUrl()) throw tripoErr;
+              console.warn('[Tripo3D] Falling back to GPU worker:', tripoErr);
+            }
+          }
+
           // If the user configured a Google Colab / Kaggle GPU worker URL in browser storage, use it directly
           // (works on both GitHub Pages and localhost without shared ZeroGPU quota limits!)
           if (getBrowserWorkerUrl() && (cloudProvider === 'kaggle' || cloudProvider === 'auto')) {

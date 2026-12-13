@@ -4,10 +4,12 @@ import {
   checkBrowserWorkerHealth,
   getBrowserGeminiKey,
   getBrowserHfToken,
+  getBrowserTripoKey,
   getBrowserWorkerToken,
   getBrowserWorkerUrl,
   setBrowserGeminiKey,
   setBrowserHfToken,
+  setBrowserTripoKey,
   setBrowserWorkerToken,
   setBrowserWorkerUrl,
   shutdownBrowserWorker,
@@ -23,6 +25,7 @@ interface SettingsModalProps {
 }
 
 type SecretKeyName =
+  | 'TRIPO_API_KEY'
   | 'GEMINI_API_KEY'
   | 'HF_TOKEN'
   | 'KAGGLE_3D_URL'
@@ -38,6 +41,13 @@ interface KeyFieldSpec {
 }
 
 const KEY_FIELDS: KeyFieldSpec[] = [
+  {
+    key: 'TRIPO_API_KEY',
+    label: 'Tripo3D API Key',
+    badge: 'Tripo3D v3.1 · Free Eval Credits',
+    placeholder: 'tsk_...',
+    help: 'Uses Tripo3D v3.1 (single or multi-view) for crisp character topology & PBR textures. Get free evaluation credits at developers.tripo3d.ai.',
+  },
   {
     key: 'GEMINI_API_KEY',
     label: 'Gemini API Key',
@@ -84,11 +94,13 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   const maskBrowserVal = (v: string) => (v.length <= 8 ? '••••' : `${v.slice(0, 4)}••••${v.slice(-4)}`);
 
   const buildBrowserStatusMap = () => {
+    const tripoKey = getBrowserTripoKey();
     const gemKey = getBrowserGeminiKey();
     const hfTok = getBrowserHfToken();
     const wUrl = getBrowserWorkerUrl();
     const wTok = getBrowserWorkerToken();
     return {
+      TRIPO_API_KEY: { configured: Boolean(tripoKey), masked: tripoKey ? maskBrowserVal(tripoKey) : '' },
       GEMINI_API_KEY: { configured: Boolean(gemKey), masked: gemKey ? maskBrowserVal(gemKey) : '' },
       HF_TOKEN: { configured: Boolean(hfTok), masked: hfTok ? maskBrowserVal(hfTok) : '' },
       KAGGLE_3D_URL: { configured: Boolean(wUrl), masked: wUrl },
@@ -138,28 +150,31 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   };
 
   const handleSave = async () => {
+    const tripoVal = drafts.TRIPO_API_KEY?.trim();
     const wUrlVal = drafts.KAGGLE_3D_URL?.trim();
     const wTokVal = drafts.KAGGLE_3D_TOKEN?.trim();
     const hfVal = drafts.HF_TOKEN?.trim();
     const gemVal = drafts.GEMINI_API_KEY?.trim();
 
     if (staticMode) {
-      if (!hfVal && !gemVal && !wUrlVal && !wTokVal) {
-        setSavedMsg('Enter a Gemini API key, Hugging Face token, or Colab/Kaggle GPU Worker URL to save.');
+      if (!tripoVal && !hfVal && !gemVal && !wUrlVal && !wTokVal) {
+        setSavedMsg('Enter a Tripo3D API key, Gemini API key, Hugging Face token, or Colab/Kaggle GPU Worker URL to save.');
         return;
       }
+      if (tripoVal) setBrowserTripoKey(tripoVal);
       if (gemVal) setBrowserGeminiKey(gemVal);
       if (hfVal) setBrowserHfToken(hfVal);
       if (wUrlVal) setBrowserWorkerUrl(wUrlVal);
       if (wTokVal) setBrowserWorkerToken(wTokVal);
       setStatusMap(buildBrowserStatusMap());
       setDrafts({});
-      setSavedMsg('Saved in browser storage and activated immediately for Colab/Kaggle GPU 3D + Gemini Vision.');
+      setSavedMsg('Saved in browser storage and activated immediately.');
       await onSaved();
       return;
     }
 
-    // Also mirror worker URL/token in browser localStorage so direct browser calls work seamlessly
+    // Also mirror keys in browser localStorage so direct browser calls work seamlessly
+    if (tripoVal) setBrowserTripoKey(tripoVal);
     if (wUrlVal) setBrowserWorkerUrl(wUrlVal);
     if (wTokVal) setBrowserWorkerToken(wTokVal);
 
@@ -200,6 +215,7 @@ export function SettingsModal({ open, onClose, capabilities, onSaved }: Settings
   };
 
   const handleClearKey = async (key: SecretKeyName) => {
+    if (key === 'TRIPO_API_KEY') setBrowserTripoKey(null);
     if (key === 'KAGGLE_3D_URL') setBrowserWorkerUrl(null);
     if (key === 'KAGGLE_3D_TOKEN') setBrowserWorkerToken(null);
     if (staticMode) {
