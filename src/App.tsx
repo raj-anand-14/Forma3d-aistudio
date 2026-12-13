@@ -757,11 +757,16 @@ export default function App() {
       setImgSettings((s) => ({ ...s, bgRemoved: false }));
       return;
     }
+    const isFullCrop = (r?: CropRect) =>
+      !r || (r.left <= 0.005 && r.top <= 0.005 && r.right >= 0.995 && r.bottom >= 0.995);
     if (imgSettings.neuralCutoutUrl) {
       setImgSettings((s) => ({
         ...s,
         bgRemoved: true,
         maskMode: 'ai_foreground',
+        ...(neuralAutoCropRect && isFullCrop(s.cropRect)
+          ? { cropRect: neuralAutoCropRect, cropZoom: 1.0 }
+          : {}),
       }));
       return;
     }
@@ -773,6 +778,9 @@ export default function App() {
         maskMode: 'ai_foreground',
         neuralCutoutUrl: result.cutoutDataUrl,
         neuralDepthUrl: null,
+        ...(result.autoCropRect && isFullCrop(s.cropRect)
+          ? { cropRect: result.autoCropRect, cropZoom: 1.0 }
+          : {}),
       }));
       setTurnaround((prev) => ({
         ...prev,
@@ -786,7 +794,7 @@ export default function App() {
         maskMode: s.aiRecognition ? 'ai_foreground' : 'auto_flood',
       }));
     }
-  }, [frontImage, isRemovingBg, imgSettings.bgRemoved, imgSettings.neuralCutoutUrl, runNeuralRemoveBgRequest]);
+  }, [frontImage, isRemovingBg, imgSettings.bgRemoved, imgSettings.neuralCutoutUrl, neuralAutoCropRect, runNeuralRemoveBgRequest]);
 
   const handleApplyAutoCrop = useCallback(async () => {
     if (!frontImage || isRemovingBg) return;
@@ -2794,6 +2802,8 @@ export default function App() {
                               setCheckPeopleOpen(true);
                               const rawSrc = editedFrontImage || frontImage;
                               if (!rawSrc) return;
+                              const isFullCrop = (r?: CropRect) =>
+                                !r || (r.left <= 0.005 && r.top <= 0.005 && r.right >= 0.995 && r.bottom >= 0.995);
                               let cutUrl = (imgSettings.bgRemoved && cutoutPreview) || imgSettings.neuralCutoutUrl;
                               if (!cutUrl) {
                                 const rmbg = await runNeuralRemoveBgRequest(rawSrc);
@@ -2804,12 +2814,21 @@ export default function App() {
                                     bgRemoved: true,
                                     maskMode: 'ai_foreground',
                                     neuralCutoutUrl: rmbg.cutoutDataUrl,
+                                    ...(rmbg.autoCropRect && isFullCrop(s.cropRect)
+                                      ? { cropRect: rmbg.autoCropRect, cropZoom: 1.0 }
+                                      : {}),
                                   }));
                                   setTurnaround((prev) => ({
                                     ...prev,
                                     front: { ...prev.front, cutoutUrl: rmbg.cutoutDataUrl, status: 'ready' },
                                   }));
                                 }
+                              } else if (neuralAutoCropRect && isFullCrop(imgSettings.cropRect)) {
+                                setImgSettings((s) => ({
+                                  ...s,
+                                  cropRect: neuralAutoCropRect,
+                                  cropZoom: 1.0,
+                                }));
                               }
                               if ((recognition?.detectedSubjects?.length ?? 0) < 2) {
                                 await analyzeUploadedImage(cutUrl || rawSrc);
