@@ -85,6 +85,67 @@ export async function shutdownBrowserWorker(overrideUrl?: string, overrideToken?
   }
 }
 
+async function pollWorkerJsonJob<T>(
+  base: string,
+  headers: Record<string, string>,
+  asyncPath: string,
+  syncPath: string,
+  payload: unknown,
+  label: string,
+): Promise<T> {
+  const startRes = await fetch(`${base}${asyncPath}`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  if (startRes.status === 404) {
+    // Backwards-compatibility fallback for older notebook instances
+    const syncRes = await fetch(`${base}${syncPath}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!syncRes.ok) {
+      const errText = await syncRes.text().catch(() => '');
+      throw new Error(`Worker ${label} (${syncRes.status}): ${errText.slice(0, 160)}`);
+    }
+    return (await syncRes.json()) as T;
+  }
+
+  if (!startRes.ok) {
+    const errText = await startRes.text().catch(() => '');
+    throw new Error(`Worker ${label} (${startRes.status}): ${errText.slice(0, 160)}`);
+  }
+
+  const { jobId } = (await startRes.json()) as { jobId?: string };
+  if (!jobId) throw new Error(`Worker ${label} did not return a jobId.`);
+
+  const maxWaitMs = 15 * 60 * 1000; // Allow first-run Qwen-Image-Edit model download on A100
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < maxWaitMs) {
+    await new Promise((r) => setTimeout(r, 2500));
+    const stRes = await fetch(`${base}/job/${jobId}`, { headers });
+    if (!stRes.ok) {
+      if (stRes.status === 404) throw new Error(`Worker ${label} job expired.`);
+      continue;
+    }
+    const st = (await stRes.json()) as { status?: string; error?: string };
+    if (st.status === 'error') {
+      throw new Error(st.error || `Worker ${label} failed.`);
+    }
+    if (st.status === 'done') {
+      const outRes = await fetch(`${base}/job/${jobId}/json`, { headers });
+      if (!outRes.ok) {
+        const errText = await outRes.text().catch(() => '');
+        throw new Error(`Worker ${label} result (${outRes.status}): ${errText.slice(0, 160)}`);
+      }
+      return (await outRes.json()) as T;
+    }
+  }
+  throw new Error(`Worker ${label} timed out after 15 minutes.`);
+}
+
 export async function runBrowserWorkerIsolateCharacters(
   imageDataUrl: string,
   subjects: DetectedSceneSubject[],
@@ -98,22 +159,20 @@ export async function runBrowserWorkerIsolateCharacters(
     ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
   };
 
-  const res = await fetch(`${base}/isolate-characters`, {
-    method: 'POST',
+  const data = await pollWorkerJsonJob<{
+    characters?: Array<{ index?: number; cutoutUrl?: string }>;
+  }>(
+    base,
     headers,
-    body: JSON.stringify({
+    '/isolate-characters-async',
+    '/isolate-characters',
+    {
       imageDataUrl,
       subjects: subjects.slice(0, 3).map((s) => `${s.name}${s.role ? ` (${s.role})` : ''}`),
       seed: Number.isFinite(seed) ? seed : 42,
-    }),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Worker isolate-characters (${res.status}): ${errText.slice(0, 160)}`);
-  }
-  const data = (await res.json()) as {
-    characters?: Array<{ index?: number; cutoutUrl?: string }>;
-  };
+    },
+    'isolate-characters',
+  );
   const chars = data?.characters ?? [];
   const out: Array<{ subj: DetectedSceneSubject; cutoutUrl: string }> = [];
   for (let i = 0; i < Math.min(subjects.length, chars.length); i++) {
@@ -135,25 +194,23 @@ async function runSingleWorkerSynthesizeCall(
     seed: number;
   },
 ): Promise<{ views: Partial<Record<'back' | 'left' | 'right', string>>; modelUsed: string }> {
-  const res = await fetch(`${base}/synthesize-views`, {
-    method: 'POST',
+  const data = await pollWorkerJsonJob<{
+    views?: Record<string, { cutoutDataUrl?: string; rawDataUrl?: string; modelUsed?: string }>;
+  }>(
+    base,
     headers,
-    body: JSON.stringify({
+    '/synthesize-views-async',
+    '/synthesize-views',
+    {
       frontDataUrl: params.frontDataUrl,
       angles: params.angles,
       prompt: params.prompt,
       backDescription: params.backDescription,
       sideDescription: params.sideDescription,
       seed: params.seed,
-    }),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Worker synthesize-views (${res.status}): ${errText.slice(0, 160)}`);
-  }
-  const data = (await res.json()) as {
-    views?: Record<string, { cutoutDataUrl?: string; rawDataUrl?: string; modelUsed?: string }>;
-  };
+    },
+    'synthesize-views',
+  );
   const views: Partial<Record<'back' | 'left' | 'right', string>> = {};
   let modelUsed = 'Qwen-Image-Edit (Colab Pro GPU)';
   for (const ang of params.angles) {
