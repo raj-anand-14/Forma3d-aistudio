@@ -511,7 +511,7 @@ async function runLocalRmbg(buf: Buffer, mimeType: string): Promise<{
   }
 
   for (let i = 0; i < total; i++) {
-    if (rgba[i * 4 + 3] >= 160) {
+    if (rgba[i * 4 + 3] >= 64) {
       const x = i % w;
       const y = Math.floor(i / w);
       if (x < minX) minX = x;
@@ -566,7 +566,7 @@ async function runLocalRmbg(buf: Buffer, mimeType: string): Promise<{
   const cutoutImg = new RawImage(defringed, w, h, 4);
   const cutoutDataUrl = await rawImageToPngDataUrl(cutoutImg);
 
-  const pad = 0.02;
+  const pad = 0.06;
   const autoCropRect =
     maxX > minX && maxY > minY
       ? {

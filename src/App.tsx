@@ -62,6 +62,7 @@ import {
   runBrowserWorkerSynthesizeViews,
   runBrowserZero123MultiView,
   synthesizeBrowserTurnaroundCutouts,
+  type PersonAssignmentMap,
 } from './engine/browserAiEngine';
 import { computeMeshStats } from './engine/printAndExport';
 import { drawSmartUvMap } from './engine/proceduralTextures';
@@ -245,6 +246,7 @@ export default function App() {
     subj: DetectedSceneSubject;
     cutoutUrl: string;
   }> | null>(null);
+  const [savedPersonMap, setSavedPersonMap] = useState<PersonAssignmentMap | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [genProgress, setGenProgress] = useState(0);
   const [genStage, setGenStage] = useState('');
@@ -789,6 +791,7 @@ export default function App() {
         front: { ...prev.front, cutoutUrl: result.cutoutDataUrl, status: 'ready', error: null },
       }));
       setVerifiedPersonCutouts(null);
+      setSavedPersonMap(null);
     } else {
       setImgSettings((s) => ({
         ...s,
@@ -923,6 +926,7 @@ export default function App() {
       setActiveTool('model');
       setDrawerOpen(true);
       setVerifiedPersonCutouts(null);
+      setSavedPersonMap(null);
       setSplitSubjectsWithAi(false);
       setSynthNotice(
         'Photo loaded. Step 1: Click Remove BG & Crop Subject -> Step 2: Check people (if 2+ people) -> Step 3: Synthesize 4 Views -> Step 4: Generate 3D Model.',
@@ -4326,9 +4330,11 @@ export default function App() {
           frontImage
         }
         detectedSubjects={recognition?.detectedSubjects ?? imgSettings.aiRecognition?.detectedSubjects ?? []}
+        savedMap={savedPersonMap}
         onClose={() => setCheckPeopleOpen(false)}
-        onApply={(isolated) => {
+        onApply={(isolated, map) => {
           setVerifiedPersonCutouts(isolated);
+          setSavedPersonMap(map);
           setSplitSubjectsWithAi(true);
         }}
         onReanalyzeWithGemini={() => {

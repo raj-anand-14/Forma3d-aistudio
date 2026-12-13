@@ -14,8 +14,9 @@ interface CheckPeopleModalProps {
   isPreparing?: boolean;
   cutoutDataUrl: string | null;
   detectedSubjects: DetectedSceneSubject[];
+  savedMap?: PersonAssignmentMap | null;
   onClose: () => void;
-  onApply: (isolated: Array<{ subj: DetectedSceneSubject; cutoutUrl: string }>) => void;
+  onApply: (isolated: Array<{ subj: DetectedSceneSubject; cutoutUrl: string }>, map: PersonAssignmentMap) => void;
   onReanalyzeWithGemini?: () => void;
 }
 
@@ -30,6 +31,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   isPreparing = false,
   cutoutDataUrl,
   detectedSubjects,
+  savedMap = null,
   onClose,
   onApply,
   onReanalyzeWithGemini,
@@ -54,10 +56,23 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   useEffect(() => {
     if (!open || isPreparing || !cutoutDataUrl) return;
     let cancelled = false;
-    setLoading(true);
     setUndoStack([]);
     setActivePerson(1);
     setZoom(1);
+
+    if (savedMap && savedMap.labels.length === savedMap.width * savedMap.height) {
+      const restored: PersonAssignmentMap = {
+        ...savedMap,
+        labels: new Uint8Array(savedMap.labels),
+      };
+      labelsRef.current = new Uint8Array(restored.labels);
+      setMapState(restored);
+      setInitialLabels(new Uint8Array(restored.labels));
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
     computePersonAssignmentMap(cutoutDataUrl, detectedSubjects)
       .then((res) => {
         if (cancelled) return;
@@ -71,7 +86,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, isPreparing, cutoutDataUrl, detectedSubjects]);
+  }, [open, isPreparing, cutoutDataUrl, detectedSubjects, savedMap]);
 
   useEffect(() => {
     if (!open) return;
@@ -425,8 +440,12 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
             disabled={!mapState}
             onClick={() => {
               if (!mapState) return;
-              const cutouts = buildCutoutsFromPersonMap(mapState);
-              onApply(cutouts);
+              const finalMap: PersonAssignmentMap = {
+                ...mapState,
+                labels: new Uint8Array(labelsRef.current ?? mapState.labels),
+              };
+              const cutouts = buildCutoutsFromPersonMap(finalMap);
+              onApply(cutouts, finalMap);
               onClose();
             }}
             className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-semibold bg-white text-slate-900 hover:bg-slate-200 disabled:opacity-40 transition"
