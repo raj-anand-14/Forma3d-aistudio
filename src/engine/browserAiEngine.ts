@@ -1193,7 +1193,7 @@ export async function runBrowserRmbg(
   }
 
   for (let i = 0; i < total; i++) {
-    if (rgba[i * 4 + 3] >= 160) {
+    if (rgba[i * 4 + 3] >= 64) {
       const x = i % w;
       const y = Math.floor(i / w);
       if (x < minX) minX = x;
@@ -1254,7 +1254,7 @@ export async function runBrowserRmbg(
   }
 
   const cutoutDataUrl = rgbaToPngDataUrl(defringed, w, h);
-  const pad = 0.02;
+  const pad = 0.06;
   const autoCropRect: CropRect =
     maxX > minX && maxY > minY
       ? {

@@ -648,7 +648,7 @@ export default function App() {
 
   const computeSubjectCropRect = useCallback((rec: ImageRecognitionResult): CropRect => {
     const [ymin, xmin, ymax, xmax] = rec.subjectBbox ?? [0, 0, 1000, 1000];
-    const pad = 0.025;
+    const pad = 0.08;
     const left = Math.max(0, Math.min(0.84, xmin / 1000 - pad));
     const top = Math.max(0, Math.min(0.84, ymin / 1000 - pad));
     const right = Math.max(left + 0.14, Math.min(1, xmax / 1000 + pad));
