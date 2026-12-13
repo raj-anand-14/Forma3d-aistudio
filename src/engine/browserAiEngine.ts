@@ -330,55 +330,66 @@ export async function runBrowserTripo3D(params: {
 
   // If a Colab/Kaggle worker URL is connected, proxy Tripo3D through it (0 VRAM, bypasses GitHub Pages CORS)
   if (workerBase) {
-    params.onProgress?.(12, 'Uploading views to Tripo3D v3.1 via worker proxy...');
-    const wHeaders: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(workerTok ? { Authorization: `Bearer ${workerTok}` } : {}),
-    };
-    const startRes = await fetch(`${workerBase}/tripo-proxy/start`, {
-      method: 'POST',
-      headers: wHeaders,
-      body: JSON.stringify({
-        apiKey,
-        frontDataUrl: params.frontDataUrl,
-        backDataUrl: params.backDataUrl,
-        leftDataUrl: params.leftDataUrl,
-        rightDataUrl: params.rightDataUrl,
-      }),
-    });
-    if (startRes.ok) {
-      const { taskId, isMultiView } = (await startRes.json()) as { taskId?: string; isMultiView?: boolean };
-      if (!taskId) throw new Error('Tripo3D proxy did not return a taskId.');
-      const label = isMultiView ? 'Tripo3D v3.1 (Multi-View)' : 'Tripo3D v3.1';
-      for (let i = 0; i < 120; i++) {
-        await new Promise((r) => setTimeout(r, 2000));
-        const stRes = await fetch(`${workerBase}/tripo-proxy/task/${taskId}`, {
-          headers: {
-            ...(workerTok ? { Authorization: `Bearer ${workerTok}` } : {}),
-            'X-Tripo-Key': apiKey,
-          },
-        });
-        if (!stRes.ok) continue;
-        const st = (await stRes.json()) as {
-          status?: string;
-          progress?: number;
-          modelUrl?: string;
-          error?: string;
-        };
-        const pct = Math.max(15, Math.min(92, Number(st.progress || 20 + i * 2)));
-        params.onProgress?.(pct, `${label} building 3D mesh & PBR textures...`);
-        if (st.status === 'failed') throw new Error(st.error || 'Tripo3D generation failed.');
-        if (st.status === 'succeeded' && st.modelUrl) {
-          params.onProgress?.(95, 'Downloading Tripo3D .GLB...');
-          const dlRes = await fetch(`${workerBase}/tripo-proxy/download?url=${encodeURIComponent(st.modelUrl)}`, {
-            headers: workerTok ? { Authorization: `Bearer ${workerTok}` } : {},
+    try {
+      params.onProgress?.(12, 'Uploading views to Tripo3D v3.1 via worker proxy...');
+      const wHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(workerTok ? { Authorization: `Bearer ${workerTok}` } : {}),
+      };
+      const startRes = await fetch(`${workerBase}/tripo-proxy/start`, {
+        method: 'POST',
+        headers: wHeaders,
+        body: JSON.stringify({
+          apiKey,
+          frontDataUrl: params.frontDataUrl,
+          backDataUrl: params.backDataUrl,
+          leftDataUrl: params.leftDataUrl,
+          rightDataUrl: params.rightDataUrl,
+        }),
+      });
+      if (startRes.ok) {
+        const { taskId, isMultiView } = (await startRes.json()) as { taskId?: string; isMultiView?: boolean };
+        if (!taskId) throw new Error('Tripo3D proxy did not return a taskId.');
+        const label = isMultiView ? 'Tripo3D v3.1 (Multi-View)' : 'Tripo3D v3.1';
+        for (let i = 0; i < 120; i++) {
+          await new Promise((r) => setTimeout(r, 2000));
+          const stRes = await fetch(`${workerBase}/tripo-proxy/task/${taskId}`, {
+            headers: {
+              ...(workerTok ? { Authorization: `Bearer ${workerTok}` } : {}),
+              'X-Tripo-Key': apiKey,
+            },
           });
-          if (!dlRes.ok) throw new Error(`Tripo3D GLB download failed (${dlRes.status}).`);
-          const blob = await dlRes.blob();
-          return { glbBlobUrl: URL.createObjectURL(blob), providerLabel: label };
+          if (!stRes.ok) continue;
+          const st = (await stRes.json()) as {
+            status?: string;
+            progress?: number;
+            modelUrl?: string;
+            error?: string;
+          };
+          const pct = Math.max(15, Math.min(92, Number(st.progress || 20 + i * 2)));
+          params.onProgress?.(pct, `${label} building 3D mesh & PBR textures...`);
+          if (st.status === 'failed') throw new Error(st.error || 'Tripo3D generation failed.');
+          if (st.status === 'succeeded' && st.modelUrl) {
+            params.onProgress?.(95, 'Downloading Tripo3D .GLB...');
+            const dlRes = await fetch(`${workerBase}/tripo-proxy/download?url=${encodeURIComponent(st.modelUrl)}`, {
+              headers: workerTok ? { Authorization: `Bearer ${workerTok}` } : {},
+            });
+            if (!dlRes.ok) throw new Error(`Tripo3D GLB download failed (${dlRes.status}).`);
+            const blob = await dlRes.blob();
+            return { glbBlobUrl: URL.createObjectURL(blob), providerLabel: label };
+          }
         }
+        throw new Error('Tripo3D generation timed out.');
+      } else if (startRes.status !== 404) {
+        const errJson = (await startRes.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(errJson.detail || `Tripo3D proxy error (${startRes.status})`);
       }
-      throw new Error('Tripo3D generation timed out.');
+    } catch (proxyErr) {
+      const msg = proxyErr instanceof Error ? proxyErr.message : String(proxyErr);
+      if (!/failed to fetch|network|load failed/i.test(msg)) {
+        throw proxyErr;
+      }
+      console.warn('[Tripo3D] Stale/unreachable worker proxy, trying direct:', msg);
     }
   }
 

@@ -1455,22 +1455,17 @@ export default function App() {
         ): Promise<{ glbProxyUrl: string; providerLabel: string }> => {
           // Priority #0: Tripo3D v3.1 API (if configured in browser storage / API Keys)
           if (getBrowserTripoKey() && (cloudProvider === 'tripo' || cloudProvider === 'auto')) {
-            try {
-              const tripoRes = await runBrowserTripo3D({
-                frontDataUrl: payload.frontDataUrl,
-                backDataUrl: payload.backDataUrl,
-                leftDataUrl: payload.leftDataUrl,
-                rightDataUrl: payload.rightDataUrl,
-                onProgress: (pct, stage) => {
-                  setGenProgress(Math.min(96, Math.round(progressBase + (pct / 100) * progressSpan)));
-                  setGenStage(`${stagePrefix}${stage}`);
-                },
-              });
-              return { glbProxyUrl: tripoRes.glbBlobUrl, providerLabel: tripoRes.providerLabel };
-            } catch (tripoErr) {
-              if (!getBrowserWorkerUrl()) throw tripoErr;
-              console.warn('[Tripo3D] Falling back to GPU worker:', tripoErr);
-            }
+            const tripoRes = await runBrowserTripo3D({
+              frontDataUrl: payload.frontDataUrl,
+              backDataUrl: payload.backDataUrl,
+              leftDataUrl: payload.leftDataUrl,
+              rightDataUrl: payload.rightDataUrl,
+              onProgress: (pct, stage) => {
+                setGenProgress(Math.min(96, Math.round(progressBase + (pct / 100) * progressSpan)));
+                setGenStage(`${stagePrefix}${stage}`);
+              },
+            });
+            return { glbProxyUrl: tripoRes.glbBlobUrl, providerLabel: tripoRes.providerLabel };
           }
 
           // If the user configured a Google Colab / Kaggle GPU worker URL in browser storage, use it directly
