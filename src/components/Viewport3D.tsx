@@ -278,6 +278,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
   const genAnimClockRef = useRef(0);
   const isGeneratingRef = useRef(isGenerating);
   isGeneratingRef.current = isGenerating;
+  const genProgressRef = useRef(genProgress);
+  genProgressRef.current = genProgress;
+  const genPointerRef = useRef(new THREE.Vector2(0, 0));
+  const genShaderMatRef = useRef<THREE.ShaderMaterial | null>(null);
   const selectionBoxRef = useRef<THREE.Box3Helper | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const axesRef = useRef<THREE.AxesHelper | null>(null);
@@ -697,7 +701,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
         if (genStageHolderRef.current && genStageHolderRef.current.visible) {
           genAnimClockRef.current += delta;
-          genStageHolderRef.current.rotation.y = Math.sin(genAnimClockRef.current * 0.65) * 0.36;
+          genStageHolderRef.current.rotation.y = Math.sin(genAnimClockRef.current * 0.52) * 0.44;
+          const sm = genShaderMatRef.current;
+          if (sm) {
+            sm.uniforms.uTime.value = genAnimClockRef.current;
+            const targetFocus = Math.max(0.05, Math.min(1, genProgressRef.current / 100));
+            sm.uniforms.uFocus.value += (targetFocus - sm.uniforms.uFocus.value) * Math.min(1, delta * 3.5);
+            sm.uniforms.uPointer.value.lerp(genPointerRef.current, Math.min(1, delta * 6.0));
+          }
           needsFollowUp = true;
         }
 
@@ -760,7 +771,17 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       }
     };
 
+    const onPointerMove = (e: PointerEvent) => {
+      if (!isGeneratingRef.current) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      genPointerRef.current.set(
+        ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+        -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1,
+      );
+    };
+
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
 
     const resizeObserver = new ResizeObserver((entries) => {
@@ -782,6 +803,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       clearTimeout(frameId);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
@@ -946,6 +968,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     };
 
     if (!isGenerating) {
+      genShaderMatRef.current = null;
       clearStage();
       stage.visible = false;
       holder.visible = true;
@@ -958,20 +981,82 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
     stage.rotation.y = 0;
     clearStage();
 
-    // Sample a dense, crisp Tripo3D-style silver/white volumetric 3D Point Cloud from the cutout silhouette
+    // Tripo3D-style glowing water-focus volumetric 3D point cloud (cohesive, never scattering)
     let cancelled = false;
-    const addPointCloud = (positions: Float32Array, colors: Float32Array) => {
+    const addPointCloud = (positions: Float32Array, colors: Float32Array, phases: Float32Array) => {
       if (cancelled || !genStageHolderRef.current?.visible) return;
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      const mat = new THREE.PointsMaterial({
-        size: 0.018,
-        vertexColors: true,
+      geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+      geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+
+      const mat = new THREE.ShaderMaterial({
         transparent: true,
-        opacity: 0.94,
-        sizeAttenuation: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        uniforms: {
+          uTime: { value: genAnimClockRef.current },
+          uFocus: { value: Math.max(0.08, genProgressRef.current / 100) },
+          uPointer: { value: genPointerRef.current.clone() },
+          uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+        },
+        vertexShader: /* glsl */ `
+          attribute vec3 aColor;
+          attribute float aPhase;
+          uniform float uTime;
+          uniform float uFocus;
+          uniform vec2 uPointer;
+          uniform float uPixelRatio;
+          varying vec3 vColor;
+          varying float vGlow;
+
+          void main() {
+            vec3 pos = position;
+            // Cohesive liquid-water harmonic wave that dampens & sharpens as generation focuses (no scattering)
+            float waveAmp = mix(0.022, 0.004, uFocus);
+            float ripple = sin(pos.y * 5.2 - uTime * 2.4 + aPhase) * 0.65
+                         + cos(pos.x * 4.6 + uTime * 1.9 + aPhase * 0.7) * 0.35;
+            pos.x += ripple * waveAmp * 0.45;
+            pos.z += cos(pos.y * 4.4 - uTime * 2.1 + aPhase) * waveAmp;
+
+            vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+            vec4 clipPos = projectionMatrix * mvPosition;
+            vec2 ndc = clipPos.xy / max(0.001, clipPos.w);
+
+            // Interactive cursor water-lens focus & glow
+            float cursorDist = length(ndc - uPointer);
+            float cursorFocus = exp(-cursorDist * cursorDist * 9.0);
+
+            // Traveling vertical focus scan band
+            float scanY = 1.05 + sin(uTime * 1.15) * 0.95;
+            float scanBand = exp(-pow((pos.y - scanY) * 3.4, 2.0));
+
+            vGlow = clamp(0.45 + 0.35 * uFocus + 0.45 * scanBand + 0.55 * cursorFocus, 0.0, 1.35);
+            vec3 waterTint = vec3(0.32, 0.90, 1.00);
+            vec3 focusedCol = mix(mix(waterTint, aColor, 0.42 + 0.58 * uFocus), vec3(0.85, 0.98, 1.0), scanBand * 0.35 + cursorFocus * 0.30);
+            vColor = focusedCol;
+
+            float baseSize = mix(24.0, 17.0, uFocus) + scanBand * 6.0 + cursorFocus * 8.0;
+            gl_PointSize = clamp((baseSize * uPixelRatio) / max(0.5, -mvPosition.z), 2.0, 18.0);
+            gl_Position = clipPos;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          varying vec3 vColor;
+          varying float vGlow;
+
+          void main() {
+            vec2 c = gl_PointCoord - vec2(0.5);
+            float d = length(c);
+            if (d > 0.5) discard;
+            float softHalo = exp(-d * d * 14.0);
+            float core = smoothstep(0.28, 0.0, d);
+            float alpha = clamp((softHalo * 0.62 + core * 0.55) * vGlow, 0.0, 1.0);
+            gl_FragColor = vec4(vColor * (0.85 + core * 0.55), alpha);
+          }
+        `,
       });
+      genShaderMatRef.current = mat;
       const pts = new THREE.Points(geo, mat);
       pts.name = 'Live_3D_PointCloud';
       stage.add(pts);
@@ -983,7 +1068,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       img.crossOrigin = 'anonymous';
       img.onload = () => {
         if (cancelled) return;
-        const S = 148;
+        const S = 156;
         const cv = document.createElement('canvas');
         cv.width = S;
         cv.height = S;
@@ -1015,6 +1100,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
 
         const ptsList: number[] = [];
         const colList: number[] = [];
+        const phaseList: number[] = [];
         for (let y = minY; y <= maxY; y++) {
           for (let x = minX; x <= maxX; x++) {
             const idx = (y * S + x) * 4;
@@ -1022,26 +1108,28 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
             if (a < 80) continue;
             const u = (x - minX) / bw - 0.5;
             const v = 1 - (y - minY) / bh;
-            const lum = (px[idx] * 0.299 + px[idx + 1] * 0.587 + px[idx + 2] * 0.114) / 255;
+            const rC = px[idx] / 255;
+            const gC = px[idx + 1] / 255;
+            const bC = px[idx + 2] / 255;
+            const lum = rC * 0.299 + gC * 0.587 + bC * 0.114;
             const radial = Math.max(0.06, 1 - Math.hypot(u * 1.9, (v - 0.5) * 1.9) * 0.72);
             const h1 = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
             const rnd1 = h1 - Math.floor(h1) - 0.5;
             const h2 = Math.sin(x * 39.346 + y * 11.135) * 24634.6345;
             const rnd2 = h2 - Math.floor(h2) - 0.5;
             const zThick = radial * 0.36 + lum * 0.12;
-            const jx = rnd1 * 0.016;
-            const jy = rnd2 * 0.016;
+            const jx = rnd1 * 0.010;
+            const jy = rnd2 * 0.010;
 
             for (const sign of [1, -1]) {
-              ptsList.push(u * worldW + jx, v * worldH + 0.08 + jy, sign * (zThick + rnd1 * 0.09));
-              // Crisp Tripo3D silver-white monochrome particle palette with subtle luminance contrast
-              const shade = 0.55 + lum * 0.45;
-              colList.push(shade * 0.94, shade * 0.97, Math.min(1, shade * 1.02));
+              ptsList.push(u * worldW + jx, v * worldH + 0.08 + jy, sign * (zThick + rnd1 * 0.05));
+              colList.push(0.28 + rC * 0.72, 0.35 + gC * 0.65, 0.42 + bC * 0.58);
+              phaseList.push((rnd1 + 0.5) * Math.PI * 2);
             }
           }
         }
         if (ptsList.length > 0) {
-          addPointCloud(new Float32Array(ptsList), new Float32Array(colList));
+          addPointCloud(new Float32Array(ptsList), new Float32Array(colList), new Float32Array(phaseList));
         }
       };
       img.src = referenceThumbUrl;
@@ -1049,6 +1137,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
       const count = 4200;
       const pos = new Float32Array(count * 3);
       const col = new Float32Array(count * 3);
+      const ph = new Float32Array(count);
       for (let i = 0; i < count; i++) {
         const phi = Math.acos(1 - (2 * (i + 0.5)) / count);
         const theta = Math.PI * (1 + Math.sqrt(5)) * i;
@@ -1056,11 +1145,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(function
         pos[i * 3] = rad * Math.sin(phi) * Math.cos(theta);
         pos[i * 3 + 1] = 0.98 + rad * Math.cos(phi) * 1.05;
         pos[i * 3 + 2] = rad * Math.sin(phi) * Math.sin(theta);
-        col[i * 3] = 0.82;
+        col[i * 3] = 0.55;
         col[i * 3 + 1] = 0.88;
-        col[i * 3 + 2] = 0.94;
+        col[i * 3 + 2] = 1.0;
+        ph[i] = (i % 64) * 0.1;
       }
-      addPointCloud(pos, col);
+      addPointCloud(pos, col, ph);
     }
 
     requestRenderRef.current();
