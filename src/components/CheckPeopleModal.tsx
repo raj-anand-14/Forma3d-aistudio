@@ -42,8 +42,10 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [inlineGeminiKey, setInlineGeminiKey] = useState('');
   const [hasGeminiKey, setHasGeminiKey] = useState(() => Boolean(getBrowserGeminiKey()));
-  const [brushSize, setBrushSize] = useState<number>(18);
+  const [brushSize, setBrushSize] = useState<number>(6);
   const [zoom, setZoom] = useState<number>(1);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 820, h: 520 });
 
   const isPaintingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
@@ -70,6 +72,22 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
       cancelled = true;
     };
   }, [open, isPreparing, cutoutDataUrl, detectedSubjects]);
+
+  useEffect(() => {
+    if (!open) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    const update = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40) {
+        setBoxSize({ w: Math.floor(r.width - 16), h: Math.floor(r.height - 16) });
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [open]);
 
   const drawOverlay = useCallback((m: PersonAssignmentMap) => {
     const cv = canvasRef.current;
@@ -149,7 +167,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
       if (!mapState || !labelsRef.current) return;
       const { width: w, height: h, rgba } = mapState;
       const labels = labelsRef.current;
-      const r = Math.max(3, Math.round((brushSize / 500) * Math.max(w, h)));
+      const r = Math.max(1, Math.round((brushSize / 1000) * Math.max(w, h)));
       const r2 = r * r;
 
       const dxTotal = p1.x - p0.x;
@@ -189,9 +207,15 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
 
   const subjectCount = Math.max(2, mapState?.subjects.length ?? 2);
 
+  const baseScale = mapState
+    ? Math.min(boxSize.w / Math.max(1, mapState.width), boxSize.h / Math.max(1, mapState.height), 1.5)
+    : 1;
+  const displayW = mapState ? Math.max(1, Math.round(mapState.width * baseScale * zoom)) : 0;
+  const displayH = mapState ? Math.max(1, Math.round(mapState.height * baseScale * zoom)) : 0;
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-3xl rounded-2xl border border-cyan-500/30 bg-[#121620] shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5">
+      <div className="w-[94vw] max-w-5xl max-h-[92vh] flex flex-col rounded-2xl border border-cyan-500/30 bg-[#121620] shadow-2xl overflow-hidden">
         <div className="flex items-start justify-between px-5 pt-4 pb-2">
           <div>
             <h2 className="text-lg font-semibold text-white">People in this photo</h2>
@@ -267,8 +291,8 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
               <span className="text-slate-400">Brush</span>
               <input
                 type="range"
-                min={4}
-                max={48}
+                min={1}
+                max={30}
                 value={brushSize}
                 onChange={(e) => setBrushSize(Number(e.target.value))}
                 className="w-20 accent-cyan-400 cursor-pointer"
@@ -305,9 +329,10 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
           </div>
         </div>
 
-        <div className="px-5 py-2">
+        <div className="px-5 py-2 flex-1 min-h-0 flex flex-col">
           <div
-            className="relative flex items-center justify-center rounded-xl bg-[#0d1017] border border-white/10 overflow-auto min-h-[320px] max-h-[440px]"
+            ref={viewportRef}
+            className="relative flex-1 min-h-[420px] h-[62vh] max-h-[68vh] rounded-xl bg-[#0d1017] border border-white/10 overflow-auto p-2 flex"
             style={{
               backgroundImage:
                 'linear-gradient(45deg, #161b26 25%, transparent 25%), linear-gradient(-45deg, #161b26 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #161b26 75%), linear-gradient(-45deg, transparent 75%, #161b26 75%)',
@@ -325,20 +350,14 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
             }}
           >
             {isPreparing || loading ? (
-              <span className="text-xs text-slate-400">
+              <span className="m-auto text-xs text-slate-400">
                 {isPreparing ? 'Removing background & detecting people...' : 'Mapping people & depth layers...'}
               </span>
             ) : (
-              <div
-                className="flex items-center justify-center p-2"
-                style={{
-                  transform: `scale(${zoom})`,
-                  transformOrigin: 'center center',
-                  transition: 'transform 80ms ease-out',
-                }}
-              >
+              <div className="m-auto shrink-0">
                 <canvas
                   ref={canvasRef}
+                  style={displayW > 0 && displayH > 0 ? { width: `${displayW}px`, height: `${displayH}px` } : undefined}
                   onPointerDown={(e) => {
                     const pt = getCanvasCoords(e.clientX, e.clientY);
                     if (!pt || !mapState || !labelsRef.current) return;
@@ -364,7 +383,7 @@ export const CheckPeopleModal: React.FC<CheckPeopleModalProps> = ({
                       // ignore
                     }
                   }}
-                  className="max-w-full max-h-[400px] w-auto h-auto cursor-crosshair touch-none"
+                  className="block cursor-crosshair touch-none"
                 />
               </div>
             )}
